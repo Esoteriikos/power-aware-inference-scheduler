@@ -178,8 +178,11 @@ def test_losses_name_what_got_worse():
     runs = [run("static", 1.0, 5.0, 0.4), run("power-limit", 0.8, 6.0, 0.0)]
     runs += [run("lookup", 0.7, 6.5, 0.02)]
     assert losses(runs) == [
-        "lookup at 250 W, 4 requests/s, seed 1: p95 latency 30% higher than static",
-        "lookup at 250 W, 4 requests/s, seed 1: p95 latency 8% higher than power-limit",
-        "lookup at 250 W, 4 requests/s, seed 1: over the cap 2.0% of the time more than power-limit",
+        f"lookup at 250 W, 4 requests/s, seed 1: {what}"
+        for what in (
+            "p95 latency 30% higher than static",
+            "p95 latency 8% higher than power-limit",
+            "over the cap 2.0% of the time more than power-limit",
+        )
     ]
     assert "| 250 | 4 | static | 1.000 | 5.00 | 40.0 | 100 | 100.0 | 0 | 1 |" in table(runs)
