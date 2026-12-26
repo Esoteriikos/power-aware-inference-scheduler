@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 
 import numpy as np
 
@@ -84,22 +84,17 @@ async def sweep(
     gpu: PowerDevice,
     sampler: PowerSampler,
     workload: Workload,
-    batches: list[int],
-    clocks: list[int],
+    settings: list[tuple[int, int]],
     seconds: float = 8.0,
     settle_s: float = 2.0,
     report: Callable[[Point], None] = lambda p: None,
 ) -> list[Point]:
+    """Measure each (batch, clock)."""
     source = RequestSource(workload)
-
-    def settings() -> Iterator[tuple[int, int]]:
-        # Shuffled, so that slow warming of the board is not mistaken for a batch effect.
-        pairs = [(b, c) for b in batches for c in clocks]
-        order = np.random.default_rng(workload.seed).permutation(len(pairs))
-        return (pairs[i] for i in order)
-
     points = []
-    for batch, clock in settings():
+    # Shuffled, so that slow warming of the board is not mistaken for a batch effect.
+    for i in np.random.default_rng(workload.seed).permutation(len(settings)):
+        batch, clock = settings[i]
         point = await measure(engine, gpu, sampler, source, batch, clock, seconds, settle_s)
         report(point)
         points.append(point)

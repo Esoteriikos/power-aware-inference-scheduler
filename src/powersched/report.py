@@ -7,8 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-BASELINES = ("static", "power-limit")
-ORDER = [*BASELINES, "pid", "lookup"]
+from .policies import BASELINES, NAMES
 
 COLUMNS = [
     ("Cap (W)", "cap_w", "{:.0f}"),
@@ -37,7 +36,7 @@ def load_runs(directory: Path) -> list[dict[str, Any]]:
             runs.append({**data["summary"], "seed": data["workload"]["seed"]})
     if not runs:
         raise FileNotFoundError(f"no run files in {directory}")
-    return sorted(runs, key=lambda r: (r["cap_w"], ORDER.index(r["policy"]), r["seed"]))
+    return sorted(runs, key=lambda r: (r["cap_w"], NAMES.index(r["policy"]), r["seed"]))
 
 
 def table(runs: list[dict[str, Any]]) -> str:
