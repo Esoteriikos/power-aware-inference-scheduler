@@ -15,6 +15,9 @@ dependencies = [
 [project.optional-dependencies]
 vllm = ["vllm==0.36.0; sys_platform == 'linux'"]
 
+[project.scripts]
+powersched = "powersched.cli:main"
+
 [dependency-groups]
 dev = [
     "pytest>=8.0",

@@ -1,10 +1,13 @@
 """Runs on a machine with an NVIDIA GPU: `uv run pytest -m gpu`."""
 
+import json
+import os
 import time
 
 import pynvml
 import pytest
 
+from powersched.cli import main
 from powersched.gpu import NvmlGpu
 from powersched.sampler import PowerSampler
 
@@ -55,3 +58,13 @@ def test_clock_cap_and_restore():
         g.set_clock(g.clock_levels[0])
         time.sleep(1)
         assert g.current_clock() <= g.clock_levels[0] + 15
+
+
+@pytest.mark.skipif("VLLM_URL" not in os.environ, reason="needs VLLM_URL")
+def test_serves_through_vllm_under_a_cap(tmp_path):
+    args = ["--no-clock-control", "--duration", "20", "--rate", "2", "--max-batch", "16"]
+    assert main(["run", "--policy", "pid", "--cap", "70%", "--out", str(tmp_path), *args]) == 0
+    (run,) = tmp_path.glob("pid-*.json")
+    data = json.loads(run.read_text())
+    assert data["summary"]["completed"] == len(data["requests"]) > 0
+    assert data["summary"]["joules_per_token"] > 0
