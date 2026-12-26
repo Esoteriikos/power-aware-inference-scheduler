@@ -33,13 +33,18 @@ from .policies import (
     needs_power_limit,
 )
 from .powermodel import MIN_BATCHES, Calibration, Point, PowerModel
-from .report import load_runs, losses, table, write_csv
+from .report import load_runs, losses, response_table, table, write_csv
 from .sampler import PowerSampler
 from .serve import RunResult, Scheduler, ServeConfig
+from .steps import Steps
 from .workload import Workload, generate
 
 
-def parse_cap(text: str, default_limit_w: float) -> float:
+def parse_cap(text: str, default_limit_w: float) -> Steps:
+    return Steps.parse(text, lambda value: parse_watts(value, default_limit_w))
+
+
+def parse_watts(text: str, default_limit_w: float) -> float:
     """`250` is watts, `75%` is a share of the GPU's default power limit."""
     watts = float(text[:-1]) / 100 * default_limit_w if text.endswith("%") else float(text)
     if watts <= 0:
@@ -77,7 +82,7 @@ def _meta(gpu: NvmlGpu, engine: VllmEngine) -> dict[str, Any]:
 
 def _workload(args: argparse.Namespace, engine: VllmEngine) -> Workload:
     return Workload(
-        rate=args.rate,
+        rate=Steps.parse(args.rate),
         duration_s=args.duration,
         prompt_tokens=args.prompt_tokens,
         output_tokens=args.output_tokens,
@@ -268,7 +273,7 @@ def _write_run(
 
 
 async def _runs(
-    args: argparse.Namespace, gpu: NvmlGpu, names: list[str], caps: list[float], seeds: list[int]
+    args: argparse.Namespace, gpu: NvmlGpu, names: list[str], caps: list[Steps], seeds: list[int]
 ) -> int:
     failed = 0
     require_control(gpu, names)
@@ -279,7 +284,7 @@ async def _runs(
             fit = _load_calibration(args.calibration, gpu, engine, base).model
         if any(map(needs_power_limit, names)):
             low, high = gpu.limit_range_w
-            outside = [f"{c:.0f}" for c in caps if not low <= c <= high]
+            outside = [f"{w:.0f}" for cap in caps for w in cap.values if not low <= w <= high]
             if outside:
                 raise ValueError(
                     f"the driver cannot enforce {', '.join(outside)} W; "
@@ -305,11 +310,12 @@ async def _runs(
                     result = await scheduler.run(generate(workload))
             finally:
                 gpu.restore()
-            summary = summarize(result, sampler, args.p95_target)
-            path = args.out / f"{policy.name}-{cap:.0f}w-seed{seed}.json"
+            summary = summarize(result, sampler, args.p95_target, workload.rate)
+            name = f"{policy.name}-{cap}w-{workload.rate}rps-seed{seed}.json"
+            path = args.out / name.replace("/", "_")
             _write_run(path, _meta(gpu, engine), workload, result, summary, sampler)
             print(
-                f"{policy.name:12s} cap {cap:.0f} W  {summary.joules_per_token:.3f} J/token  "
+                f"{policy.name:12s} cap {cap} W  {summary.joules_per_token:.3f} J/token  "
                 f"p95 {summary.p95_latency_s:.2f} s  over cap {summary.over_cap_share:.1%}  "
                 f"{summary.tokens_per_s:.0f} tok/s  failed {summary.failed}  {path}",
                 flush=True,
@@ -342,6 +348,9 @@ def cmd_compare(args: argparse.Namespace) -> int:
 def cmd_table(args: argparse.Namespace) -> int:
     runs = load_runs(args.out)
     print(table(runs))
+    steps = response_table(runs)
+    if steps:
+        print(f"\n{steps}")
     worse = losses(runs)
     if worse:
         print("\nWhere a controller is worse than a fixed setting:")
@@ -365,7 +374,9 @@ def build_parser() -> argparse.ArgumentParser:
     load.add_argument("--url", default=url, help="vLLM server; also VLLM_URL")
     load.add_argument("--model", help="served model name; the server's first model if not given")
     load.add_argument("--max-batch", type=int, default=128, help="at most vLLM's --max-num-seqs")
-    load.add_argument("--rate", type=float, default=4.0, help="mean requests per second")
+    load.add_argument(
+        "--rate", default="4", help="mean requests per second; 2/8@40 changes it to 8 after 40 s"
+    )
     load.add_argument("--duration", type=float, default=120.0, help="seconds of arrivals")
     load.add_argument("--prompt-tokens", type=int, default=512, help="mean prompt length")
     load.add_argument("--output-tokens", type=int, default=256, help="mean output length")
@@ -401,7 +412,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", type=Path, default=Path("results/validation.json"))
     p = add("run", cmd_run, [gpu, load, serve], "serve one workload with one policy")
     p.add_argument("--policy", choices=NAMES, default="lookup")
-    p.add_argument("--cap", required=True, help="watts, or a share of the default limit: 75%%")
+    p.add_argument(
+        "--cap",
+        required=True,
+        help="watts, or a share of the default limit: 75%%. 80%%/50%%@40 lowers it after 40 s",
+    )
     p = add("compare", cmd_compare, [gpu, load, serve], "every policy at every cap, same workload")
     p.add_argument("--caps", default="50%,65%,80%", help="comma list, as for run --cap")
     p.add_argument("--policies", default=",".join(MAIN), help=f"comma list from {', '.join(NAMES)}")

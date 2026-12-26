@@ -30,9 +30,9 @@ def test_energy_covers_the_whole_window_between_samples():
     assert sampled([100.0] * 10, period=1.0).energy_j(0.5, 7.5) == pytest.approx(700.0)
 
 
-def test_time_over_counts_only_samples_above_the_cap():
-    s = sampled([100, 300, 300, 100, 250, 100], period=1.0)
-    assert s.time_over(250, 0.0, 5.0) == pytest.approx(2.0)
+def test_segments_cover_the_window_without_gaps():
+    s = sampled([100, 300, 200], period=1.0)
+    assert s.segments(0.5, 2.5) == [(0.5, 1.5, 300), (2.0, 0.5, 200)]
 
 
 def test_empty_window_is_none():

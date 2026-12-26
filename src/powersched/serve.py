@@ -15,6 +15,7 @@ from .engine import Engine
 from .gpu import PowerDevice
 from .policies import Observation, Policy, Setting
 from .sampler import PowerSampler
+from .steps import Steps
 from .workload import Request
 
 
@@ -41,7 +42,7 @@ class DecisionRecord:
 
 @dataclass(frozen=True)
 class ServeConfig:
-    cap_w: float
+    cap: Steps
     interval_s: float = 0.5
     rate_window_s: float = 10.0
     # Output lengths assumed until enough requests have finished to measure them.
@@ -52,7 +53,7 @@ class ServeConfig:
 @dataclass
 class RunResult:
     policy: str
-    cap_w: float
+    cap: Steps
     started: float
     ended: float
     energy_counter_j: float | None
@@ -78,13 +79,13 @@ class Scheduler:
         self._batch = 1
         self._clock: int | None = None
         self._start = 0.0
+        self._driver_limit_w: float | None = None
 
     async def run(self, requests: list[Request]) -> RunResult:
         loop = asyncio.get_running_loop()
         records: list[Record] = []
         decisions: list[DecisionRecord] = []
-        if self.policy.driver_limit:
-            self.gpu.set_power_limit(self.config.cap_w)
+        self._limit_driver(self.config.cap.at(0))
         self._apply(self.policy.start())
         energy = self.gpu.total_energy_j()
         self._start = loop.time()
@@ -112,7 +113,7 @@ class Scheduler:
             await asyncio.gather(*tasks, return_exceptions=True)
         used = energy_end - energy if energy is not None and energy_end is not None else None
         return RunResult(
-            self.policy.name, self.config.cap_w, self._start, ended, used, records, decisions
+            self.policy.name, self.config.cap, self._start, ended, used, records, decisions
         )
 
     @staticmethod
@@ -159,6 +160,11 @@ class Scheduler:
         self._lengths.append(record.tokens)
 
     # -- control -----------------------------------------------------------
+    def _limit_driver(self, cap_w: float) -> None:
+        if self.policy.driver_limit and cap_w != self._driver_limit_w:
+            self.gpu.set_power_limit(cap_w)
+            self._driver_limit_w = cap_w
+
     def _apply(self, setting: Setting) -> None:
         if setting.clock != self._clock:
             self.gpu.set_clock(setting.clock)
@@ -166,7 +172,7 @@ class Scheduler:
         self._batch = setting.batch
         self._admit()
 
-    def _observe(self, now: float) -> Observation:
+    def _observe(self, now: float, elapsed: float) -> Observation:
         c = self.config
         while self._arrivals and self._arrivals[0] < now - c.rate_window_s:
             self._arrivals.popleft()
@@ -175,8 +181,8 @@ class Scheduler:
         known = len(lengths) >= c.learn_after
         return Observation(
             power_w=self.sampler.mean_power(now - c.interval_s, now),
-            cap_w=c.cap_w,
-            interval_s=c.interval_s,
+            cap_w=c.cap.at(now - self._start),
+            interval_s=elapsed,
             queued=len(self._queue),
             running=len(self._running),
             arrivals_per_s=len(self._arrivals) / window,
@@ -188,11 +194,19 @@ class Scheduler:
 
     async def _control(self, decisions: list[DecisionRecord]) -> None:
         loop = asyncio.get_running_loop()
+        now = self._start
         while True:
-            await asyncio.sleep(self.config.interval_s)
+            last = now
+            due = last + self.config.interval_s
+            change = self.config.cap.next_change(last - self._start)
+            if change is not None:
+                # A new cap is acted on when it arrives, not at the next interval.
+                due = min(due, self._start + change)
+            await asyncio.sleep(due - loop.time())
             self.sampler.raise_if_failed()
-            now = loop.time()
-            seen = self._observe(now)
+            now = max(loop.time(), due)
+            seen = self._observe(now, now - last)
+            self._limit_driver(seen.cap_w)
             setting = self.policy.decide(seen)
             self._apply(setting)
             decisions.append(

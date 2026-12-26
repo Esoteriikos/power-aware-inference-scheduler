@@ -87,20 +87,15 @@ class PowerSampler:
         watts = [w for _, w in self.window(t0, t1)]
         return sum(watts) / len(watts) if watts else None
 
-    def _segments(self, t0: float, t1: float) -> list[tuple[float, float]]:
-        """(seconds, watts) pieces that cover [t0, t1], each sample held until the next."""
+    def segments(self, t0: float, t1: float) -> list[tuple[float, float, float]]:
+        """(start, seconds, watts) pieces covering [t0, t1], each sample held until the next."""
         pts = self.window(t0, t1)
         if not pts:
             return []
         starts = [t0, *(t for t, _ in pts[1:])]
         ends = [*(t for t, _ in pts[1:]), t1]
-        return [(b - a, w) for a, b, (_, w) in zip(starts, ends, pts, strict=True)]
+        return [(a, b - a, w) for a, b, (_, w) in zip(starts, ends, pts, strict=True)]
 
     def energy_j(self, t0: float, t1: float) -> float | None:
-        segments = self._segments(t0, t1)
-        return sum(dt * w for dt, w in segments) if segments else None
-
-    def time_over(self, cap_w: float, t0: float, t1: float) -> float | None:
-        """Seconds in [t0, t1] with power above the cap."""
-        segments = self._segments(t0, t1)
-        return sum(dt for dt, w in segments if w > cap_w) if segments else None
+        segments = self.segments(t0, t1)
+        return sum(dt * w for _, dt, w in segments) if segments else None

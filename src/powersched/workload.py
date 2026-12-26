@@ -7,13 +7,15 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .steps import Steps
+
 # Token ids every common tokenizer has, clear of the special tokens at the start.
 TOKEN_RANGE = (1_000, 20_000)
 
 
 @dataclass(frozen=True)
 class Workload:
-    rate: float = 4.0
+    rate: float | Steps = 4.0
     duration_s: float = 120.0
     prompt_tokens: int = 512
     output_tokens: int = 256
@@ -53,9 +55,15 @@ class RequestSource:
         return self._rng.integers(*TOKEN_RANGE, size=prompt).tolist(), output
 
     def arrivals(self) -> Iterator[Request]:
+        rate = Steps.of(self.workload.rate)
         t, i = 0.0, 0
         while True:
-            t += float(self._rng.exponential(1.0 / self.workload.rate))
+            change = rate.next_change(t)
+            t += float(self._rng.exponential(1.0 / rate.at(t)))
+            if change is not None and t >= change and change < self.workload.duration_s:
+                # A Poisson process has no memory, so it can restart at the change.
+                t = change
+                continue
             if t >= self.workload.duration_s:
                 return
             prompt, output = self.body()

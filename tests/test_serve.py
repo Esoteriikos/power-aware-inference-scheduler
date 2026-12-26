@@ -11,6 +11,7 @@ from powersched.policies import Lookup, Pid, Setting, Static
 from powersched.powermodel import PowerModel
 from powersched.sampler import PowerSampler
 from powersched.serve import Scheduler, ServeConfig
+from powersched.steps import Steps
 from powersched.workload import Request, Workload, generate
 
 MODEL = PowerModel.fit(grid())
@@ -23,16 +24,17 @@ async def sampling(sampler):
         await asyncio.sleep(sampler.period)
 
 
-def serve(policy, cap, requests=None, gpu=None, target=8.0):
+def serve(policy, cap, requests=None, gpu=None, target=8.0, load=LOAD):
     gpu = gpu or Double()
 
     async def go():
         sampler = PowerSampler(gpu, clock=asyncio.get_running_loop().time)
         task = asyncio.create_task(sampling(sampler))
-        config = ServeConfig(cap_w=cap, expected_output=128)
-        result = await Scheduler(gpu, gpu, sampler, policy, config).run(requests or generate(LOAD))
+        config = ServeConfig(Steps.of(cap), expected_output=128)
+        todo = requests or generate(load)
+        result = await Scheduler(gpu, gpu, sampler, policy, config).run(todo)
         task.cancel()
-        return result, summarize(result, sampler, target)
+        return result, summarize(result, sampler, target, load.rate)
 
     return (*run_virtual(go()), gpu)
 
@@ -160,3 +162,41 @@ def test_calibration_reports_an_engine_failure():
 
     with pytest.raises(ConnectionError):
         run_virtual(go())
+
+
+# -- changes during a run ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("policy", "within"),
+    [(lambda: Pid(64, CLOCKS), 6.0), (lambda: Lookup(64, CLOCKS, MODEL, 8.0), 0.2)],
+)
+def test_a_lower_cap_is_met_soon(policy, within):
+    cap = Steps(((0, 340), (30, 200), (45, 340)))
+    busy = Workload(rate=20, duration_s=60, prompt_tokens=8, output_tokens=128)
+    result, s, _ = serve(policy(), cap, load=busy)
+    down, up = s.responses
+    assert (down.kind, down.at_s, down.value) == ("cap", 30, 200)
+    assert down.settle_s <= within
+    # PID has to try a setting to learn that it is too much.
+    assert up.over_cap_j == 0 or s.policy == "pid"
+    # The new cap is acted on when it arrives.
+    assert any(d.t == pytest.approx(30) for d in result.decisions)
+
+
+def test_a_driver_limit_follows_the_cap():
+    gpu = Double()
+    limits = []
+    gpu.set_power_limit = limits.append
+    cap = Steps(((0, 300), (10, 200), (20, 300)))
+    serve(Static(64, CLOCKS, driver_limit=True), cap, gpu=gpu)
+    assert limits == [300, 200, 300]
+
+
+def test_a_burst_does_not_break_the_cap_under_lookup():
+    load = Workload(rate=Steps(((0, 1), (20, 25), (40, 1))), duration_s=60, output_tokens=128)
+    _, lookup, _ = serve(Lookup(64, CLOCKS, MODEL, 8.0), 240, load=load)
+    _, static, _ = serve(Static(64, CLOCKS), 240, load=load)
+    assert lookup.responses[0].over_cap_j == 0
+    assert static.responses[0].over_cap_j > 0
+    assert static.responses[0].settle_s is None

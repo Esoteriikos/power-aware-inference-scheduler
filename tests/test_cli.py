@@ -58,8 +58,8 @@ SHORT += ["--max-batch", "64", "--cooldown", "0"]
 
 
 def test_caps_are_watts_or_a_share_of_the_default_limit():
-    assert parse_cap("250", 400) == 250
-    assert parse_cap("75%", 400) == 300
+    assert str(parse_cap("250", 400)) == "250"
+    assert parse_cap("75%/200@40", 400).points == ((0, 300), (40, 200))
     with pytest.raises(ValueError, match="above 0"):
         parse_cap("0", 400)
 
@@ -67,13 +67,25 @@ def test_caps_are_watts_or_a_share_of_the_default_limit():
 def test_compare_writes_every_run_and_restores_the_gpu(machine, tmp_path, capsys):
     assert main(["compare", "--caps", "60%", *SHORT]) == 0
     names = {p.name for p in (tmp_path / "results/runs").glob("*.json")}
-    assert names == {f"{p}-240w-seed1.json" for p in MAIN}
+    assert names == {f"{p}-240w-20rps-seed1.json" for p in MAIN}
     assert (tmp_path / "results/runs/summary.csv").read_text().count("\n") == 5
     assert (machine.clock, machine.limit) == (CLOCKS[-1], None)
-    run = json.loads((tmp_path / "results/runs/lookup-240w-seed1.json").read_text())
+    run = json.loads((tmp_path / "results/runs/lookup-240w-20rps-seed1.json").read_text())
     assert run["meta"]["vllm"] == "0.36.0"
     assert len(run["requests"]) == run["summary"]["completed"]
-    assert "| 240 | lookup |" in capsys.readouterr().out
+    assert "| 240 | 20 | lookup |" in capsys.readouterr().out
+
+
+def test_steps_of_cap_and_rate_are_reported(machine, tmp_path, capsys):
+    args = [*SHORT, "--rate", "10/20@0.5", "--cap", "300/200@0.7", "--policy", "power-limit"]
+    assert main(["run", *args]) == 0
+    (path,) = (tmp_path / "results/runs").glob("*.json")
+    assert path.name == "power-limit-300_200@0.7w-10_20@0.5rps-seed1.json"
+    capsys.readouterr()
+    assert main(["table"]) == 0
+    out = capsys.readouterr().out
+    assert "| cap to 200 W at 0.7 s | power-limit |" in out
+    assert "| rate to 20 requests/s at 0.5 s | power-limit |" in out
 
 
 def test_run_reports_failed_requests_in_its_exit_code(machine):
@@ -150,7 +162,9 @@ def test_a_calibration_for_something_else_is_refused():
 def test_losses_name_what_got_worse():
     def run(policy, jpt, p95, over):
         return {
+            "cap": "250",
             "cap_w": 250.0,
+            "rate": "4",
             "policy": policy,
             "seed": 1,
             "joules_per_token": jpt,
@@ -164,8 +178,8 @@ def test_losses_name_what_got_worse():
     runs = [run("static", 1.0, 5.0, 0.4), run("power-limit", 0.8, 6.0, 0.0)]
     runs += [run("lookup", 0.7, 6.5, 0.02)]
     assert losses(runs) == [
-        "lookup at 250 W, seed 1: p95 latency 30% higher than static",
-        "lookup at 250 W, seed 1: p95 latency 8% higher than power-limit",
-        "lookup at 250 W, seed 1: over the cap 2.0% of the time more than power-limit",
+        "lookup at 250 W, 4 requests/s, seed 1: p95 latency 30% higher than static",
+        "lookup at 250 W, 4 requests/s, seed 1: p95 latency 8% higher than power-limit",
+        "lookup at 250 W, 4 requests/s, seed 1: over the cap 2.0% of the time more than power-limit",
     ]
-    assert "| 250 | static | 1.000 | 5.00 | 40.0 | 100 | 100.0 | 0 | 1 |" in table(runs)
+    assert "| 250 | 4 | static | 1.000 | 5.00 | 40.0 | 100 | 100.0 | 0 | 1 |" in table(runs)
