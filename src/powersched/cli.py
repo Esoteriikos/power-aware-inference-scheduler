@@ -124,6 +124,13 @@ def cmd_info(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_reset(args: argparse.Namespace) -> int:
+    with _gpu(args) as gpu:
+        gpu.reset()
+        print(f"clock unlocked, power limit {gpu.default_limit_w:.0f} W")
+    return 0
+
+
 # -- calibrate -------------------------------------------------------------
 def describe_fit(model: PowerModel) -> str:
     return (
@@ -320,6 +327,8 @@ async def _runs(
                 f"{summary.tokens_per_s:.0f} tok/s  failed {summary.failed}  {path}",
                 flush=True,
             )
+            if summary.blind_s:
+                print(f"  power readings were unusable for {summary.blind_s:.1f} s", flush=True)
             failed += summary.failed
     return failed
 
@@ -401,6 +410,7 @@ def build_parser() -> argparse.ArgumentParser:
         return p
 
     add("info", cmd_info, [gpu], "show the GPU's power readings, limits and clocks")
+    add("reset", cmd_reset, [gpu], "unlock the clock and set the default power limit")
     p = add(
         "calibrate", cmd_calibrate, [gpu, load], "measure power and speed at each batch and clock"
     )

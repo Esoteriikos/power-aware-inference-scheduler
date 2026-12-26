@@ -84,11 +84,23 @@ class NvmlDouble:
         self._set("unlock")
 
 
+class GuardDouble:
+    log: list = []
+
+    def __init__(self, uuid, limit_mw):
+        self.log.append(("guard", uuid, limit_mw))
+
+    def release(self, restored):
+        self.log.append(("release", restored))
+
+
 @pytest.fixture
 def nvml(monkeypatch):
     def install(**kwargs):
         double = NvmlDouble(**kwargs)
         monkeypatch.setattr(gpu_module, "pynvml", double)
+        monkeypatch.setattr(gpu_module, "Guard", GuardDouble)
+        GuardDouble.log = double.calls
         return double
 
     return install
@@ -129,7 +141,34 @@ def test_exit_restores_limit_and_clock_after_an_error(nvml):
         raise KeyboardInterrupt
     assert ("limit", 250_000) in double.calls
     assert ("lock", 210, g.clock_levels[0]) in double.calls
-    assert double.calls[-3:] == [("unlock",), ("limit", 400_000), ("shutdown",)]
+    assert double.calls[-4:] == [
+        ("unlock",),
+        ("limit", 400_000),
+        ("release", True),
+        ("shutdown",),
+    ]
+
+
+def test_guard_starts_before_the_first_change_and_takes_over_if_restoring_fails(nvml):
+    def refuse(handle, milliwatts):
+        raise pynvml.NVMLError(pynvml.NVML_ERROR_UNKNOWN)
+
+    double = nvml()
+    with pytest.raises(pynvml.NVMLError), NvmlGpu() as g:
+        g.set_power_limit(250)
+        double.nvmlDeviceSetPowerManagementLimit = refuse
+    calls = double.calls
+    assert calls.index(("guard", "GPU-1", 400_000)) < calls.index(("limit", 250_000))
+    assert ("release", False) in calls
+
+
+def test_reset_goes_to_the_board_default(nvml):
+    double = nvml()
+    double.limit = 200_000
+    with NvmlGpu() as g:
+        g.reset()
+    assert ("limit", 400_000) in double.calls
+    assert ("unlock",) in double.calls
 
 
 def test_exit_leaves_untouched_settings_alone(nvml):

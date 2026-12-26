@@ -15,6 +15,8 @@ from typing import Protocol, Self
 
 import pynvml
 
+from .guard import Guard
+
 
 class PowerDevice(Protocol):
     """What the sampler and the controller need from a GPU."""
@@ -51,7 +53,11 @@ def pick_levels(supported: list[int], count: int, min_fraction: float) -> list[i
 
 
 class NvmlGpu:
-    """Context manager. Leaving it restores the power limit and unlocks the clock."""
+    """Context manager. Leaving it restores the power limit and unlocks the clock.
+
+    Before the first change it starts a guard process that does the same if this one
+    is killed.
+    """
 
     def __init__(
         self,
@@ -65,6 +71,7 @@ class NvmlGpu:
         self._closed = False
         self._clock_locked = False
         self._limit_changed = False
+        self._guard: Guard | None = None
         try:
             self._handle = (
                 pynvml.nvmlDeviceGetHandleByUUID(uuid)
@@ -164,14 +171,25 @@ class NvmlGpu:
             return False
         return True
 
-    @staticmethod
-    def _privileged(fn, *args) -> None:
+    def _privileged(self, fn, *args) -> None:
+        if self._guard is None:
+            self._guard = Guard(self.uuid, self._initial_limit_mw)
         try:
             fn(*args)
         except pynvml.NVMLError_NoPermission as e:
             raise GpuPermissionError(
                 f"{fn.__name__} needs root; run with sudo, or pass --no-clock-control"
             ) from e
+
+    def reset(self) -> None:
+        """Unlock the clock and set the board's default power limit."""
+        self._privileged(pynvml.nvmlDeviceResetGpuLockedClocks, self._handle)
+        self._privileged(
+            pynvml.nvmlDeviceSetPowerManagementLimit,
+            self._handle,
+            round(self.default_limit_w * 1000),
+        )
+        self._clock_locked = self._limit_changed = False
 
     # -- lifecycle ---------------------------------------------------------
     def restore(self) -> None:
@@ -191,9 +209,13 @@ class NvmlGpu:
         if self._closed:
             return
         self._closed = True
+        restored = False
         try:
             self.restore()
+            restored = True
         finally:
+            if self._guard is not None:
+                self._guard.release(restored)
             pynvml.nvmlShutdown()
 
     def __enter__(self) -> Self:

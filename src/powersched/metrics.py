@@ -47,6 +47,8 @@ class Summary:
     duration_s: float
     completed: int
     failed: int
+    longest_gap_s: float
+    blind_s: float
     responses: list[Response] = field(default_factory=list)
 
 
@@ -86,6 +88,13 @@ def responses(result: RunResult, sampler: PowerSampler, rate: Steps) -> list[Res
             )
         )
     return found
+
+
+def _blind_seconds(result: RunResult) -> float:
+    """Time the controller held the safest setting for want of a usable reading."""
+    times = [d.t for d in result.decisions] + [result.ended - result.started]
+    pairs = zip(result.decisions, times[1:], strict=True)
+    return sum(until - d.t for d, until in pairs if d.blind)
 
 
 def summarize(
@@ -133,5 +142,7 @@ def summarize(
         duration_s=t1 - t0,
         completed=len(done),
         failed=len(failed),
+        longest_gap_s=sampler.longest_gap(t0, t1),
+        blind_s=_blind_seconds(result),
         responses=responses(result, sampler, rate),
     )

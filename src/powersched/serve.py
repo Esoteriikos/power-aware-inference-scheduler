@@ -38,6 +38,7 @@ class DecisionRecord:
     power_w: float | None
     queued: int
     running: int
+    blind: bool = False
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,11 @@ class ServeConfig:
     # Output lengths assumed until enough requests have finished to measure them.
     expected_output: int = 256
     learn_after: int = 20
+    # Without a power reading for this long, or with one that no longer changes while
+    # the GPU works, the controller cannot know what it is doing.
+    stale_after_s: float = 1.0
+    frozen_after_s: float = 5.0
+    give_up_after_s: float = 30.0
 
 
 @dataclass
@@ -80,6 +86,8 @@ class Scheduler:
         self._clock: int | None = None
         self._start = 0.0
         self._driver_limit_w: float | None = None
+        # Time worked since the power reading last changed.
+        self._still_s = 0.0
 
     async def run(self, requests: list[Request]) -> RunResult:
         loop = asyncio.get_running_loop()
@@ -172,6 +180,21 @@ class Scheduler:
         self._batch = setting.batch
         self._admit()
 
+    def _blind(self, now: float, elapsed: float) -> str | None:
+        """Why the power readings cannot be used, if they cannot."""
+        c = self.config
+        age = self.sampler.age(now)
+        if age > c.stale_after_s:
+            return f"no power reading for {age:.1f} s"
+        # An idle GPU can hold one value. Under load the reading is expected to move.
+        if self.sampler.unchanged_for(now) < elapsed:
+            self._still_s = 0.0
+        elif self._running:
+            self._still_s += elapsed
+        if self._still_s > c.frozen_after_s:
+            return f"the same power reading for {self._still_s:.1f} s of work"
+        return None
+
     def _observe(self, now: float, elapsed: float) -> Observation:
         c = self.config
         while self._arrivals and self._arrivals[0] < now - c.rate_window_s:
@@ -195,6 +218,7 @@ class Scheduler:
     async def _control(self, decisions: list[DecisionRecord]) -> None:
         loop = asyncio.get_running_loop()
         now = self._start
+        blind_since: float | None = None
         while True:
             last = now
             due = last + self.config.interval_s
@@ -203,11 +227,19 @@ class Scheduler:
                 # A new cap is acted on when it arrives, not at the next interval.
                 due = min(due, self._start + change)
             await asyncio.sleep(due - loop.time())
-            self.sampler.raise_if_failed()
             now = max(loop.time(), due)
             seen = self._observe(now, now - last)
             self._limit_driver(seen.cap_w)
-            setting = self.policy.decide(seen)
+            problem = self._blind(now, now - last)
+            if problem is None:
+                blind_since = None
+                setting = self.policy.decide(seen)
+            else:
+                blind_since = last if blind_since is None else blind_since
+                if now - blind_since > self.config.give_up_after_s:
+                    raise RuntimeError(f"stopped: {problem}") from self.sampler.last_error
+                # The first setting is the one that draws least.
+                setting = self.policy.start()
             self._apply(setting)
             decisions.append(
                 DecisionRecord(
@@ -217,5 +249,6 @@ class Scheduler:
                     seen.power_w,
                     seen.queued,
                     seen.running,
+                    blind=problem is not None,
                 )
             )

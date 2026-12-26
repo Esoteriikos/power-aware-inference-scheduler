@@ -45,9 +45,15 @@ class Double:
         self.restored = 0
         self.fail_requests: set[int] = set()
         self._seen = 0
+        self._reads = 0
+        self.fault: Callable[[], float] | None = None
 
     def read_power(self) -> float:
-        return power(self.running, self.clock)
+        if self.fault is not None:
+            return self.fault()
+        # A real reading is never the same twice in a row while the GPU works.
+        self._reads += 1
+        return power(self.running, self.clock) + 0.001 * (self._reads % 2)
 
     def total_energy_j(self) -> float | None:
         return None

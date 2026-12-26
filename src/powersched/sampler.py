@@ -24,7 +24,9 @@ class PowerSampler:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self._error: BaseException | None = None
+        self.last_error: Exception | None = None
+        self._changed_at: float | None = None
+        self._began = clock()
 
     # -- collection --------------------------------------------------------
     def sample_once(self) -> None:
@@ -33,22 +35,25 @@ class PowerSampler:
         # The reading belongs to the middle of the call.
         t = 0.5 * (before + self.clock())
         with self._lock:
+            if not self._w or watts != self._w[-1]:
+                self._changed_at = t
             self._t.append(t)
             self._w.append(watts)
 
     def _run(self) -> None:
         due = self.clock()
-        try:
-            while not self._stop.is_set():
+        while not self._stop.is_set():
+            try:
                 self.sample_once()
-                due += self.period
-                delay = due - self.clock()
-                if delay > 0:
-                    self._stop.wait(delay)
-                else:
-                    due = self.clock()
-        except BaseException as e:
-            self._error = e
+            except Exception as e:
+                # A failed read may be brief. Its absence shows in `age`.
+                self.last_error = e
+            due += self.period
+            delay = due - self.clock()
+            if delay > 0:
+                self._stop.wait(delay)
+            else:
+                due = self.clock()
 
     def start(self) -> None:
         self._stop.clear()
@@ -58,12 +63,9 @@ class PowerSampler:
     def stop(self) -> None:
         if self._thread is not None:
             self._stop.set()
-            self._thread.join()
+            # A read that hangs in the driver must not hang the exit.
+            self._thread.join(timeout=2)
             self._thread = None
-
-    def raise_if_failed(self) -> None:
-        if self._error is not None:
-            raise RuntimeError("power sampling stopped") from self._error
 
     def __enter__(self) -> Self:
         self.start()
@@ -76,6 +78,21 @@ class PowerSampler:
         tb: TracebackType | None,
     ) -> None:
         self.stop()
+
+    # -- health ------------------------------------------------------------
+    def age(self, now: float) -> float:
+        """Seconds since the last reading."""
+        with self._lock:
+            return now - (self._t[-1] if self._t else self._began)
+
+    def unchanged_for(self, now: float) -> float:
+        """Seconds since a reading differed from the one before it."""
+        with self._lock:
+            return now - (self._began if self._changed_at is None else self._changed_at)
+
+    def longest_gap(self, t0: float, t1: float) -> float:
+        times = [t0, *(t for t, _ in self.window(t0, t1)), t1]
+        return max(b - a for a, b in zip(times, times[1:], strict=False))
 
     # -- queries -----------------------------------------------------------
     def window(self, t0: float, t1: float) -> list[tuple[float, float]]:
