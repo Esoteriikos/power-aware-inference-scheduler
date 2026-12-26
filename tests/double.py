@@ -72,9 +72,11 @@ class Double:
         self.running += 1
         self.peak_running = max(self.peak_running, self.running)
         try:
-            for _ in range(output_tokens):
-                await asyncio.sleep(interval(self.running, self.clock))
-                on_tokens(1)
+            while output_tokens:
+                n = min(8, output_tokens)
+                await asyncio.sleep(n * interval(self.running, self.clock))
+                on_tokens(n)
+                output_tokens -= n
         finally:
             self.running -= 1
 
