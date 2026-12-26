@@ -1,24 +1,19 @@
 [project]
 name = "power-aware-inference-scheduler"
 version = "0.1.0"
-description = "Batch and clock scheduling for LLM inference under a power cap: fewest joules per token within a latency target"
+description = "Batch and clock control for vLLM under a GPU power cap: fewest joules per token within a latency target"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.12,<3.14"
 license = { file = "LICENSE" }
 authors = [{ name = "Esoteriikos" }]
 dependencies = [
+    "aiohttp>=3.11",
     "numpy>=2.0",
+    "nvidia-ml-py>=12.560",
 ]
 
 [project.optional-dependencies]
-cpu = [
-    "onnxruntime>=1.20",
-    "tokenizers>=0.20",
-    "huggingface-hub>=0.26",
-]
-
-[project.scripts]
-powersched = "powersched.cli:main"
+vllm = ["vllm==0.36.0; sys_platform == 'linux'"]
 
 [dependency-groups]
 dev = [
@@ -36,11 +31,12 @@ packages = ["src/powersched"]
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "N", "W"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+pythonpath = ["tests"]
+addopts = "-q --strict-markers"
+markers = ["gpu: needs an NVIDIA GPU"]

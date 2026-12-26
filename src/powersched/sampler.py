@@ -1,109 +1,106 @@
-"""Power sampling at a fixed rate, aligned with the serving loop's clock.
-
-With a real clock a thread reads the backend's power every 1/hz seconds.
-With a virtual clock the sampler is driven by clock advances and emits one
-sample for every grid point the advance crossed, reading the backend's power
-for the state it is in during that interval.
-"""
+"""Power samples at a fixed rate, on the same monotonic clock as request timestamps."""
 
 from __future__ import annotations
 
-import math
 import threading
-from dataclasses import dataclass
+import time
+from bisect import bisect_left, bisect_right
+from collections.abc import Callable
+from types import TracebackType
+from typing import Self
 
-from .backends.base import Backend
-from .clock import Clock
-
-
-@dataclass(frozen=True)
-class Sample:
-    t: float
-    watts: float | None
+from .gpu import PowerDevice
 
 
 class PowerSampler:
-    def __init__(self, backend: Backend, clock: Clock, hz: float = 10.0) -> None:
-        self.backend = backend
-        self.clock = clock
-        self.hz = hz
+    def __init__(
+        self, gpu: PowerDevice, hz: float = 10.0, clock: Callable[[], float] = time.monotonic
+    ) -> None:
+        self.gpu = gpu
         self.period = 1.0 / hz
-        self._samples: list[Sample] = []
+        self.clock = clock
+        self._t: list[float] = []
+        self._w: list[float] = []
         self._lock = threading.Lock()
-        self._thread: threading.Thread | None = None
         self._stop = threading.Event()
-        self._next_grid_t = 0.0
+        self._thread: threading.Thread | None = None
+        self._error: BaseException | None = None
 
-    # -- lifecycle ---------------------------------------------------------
+    # -- collection --------------------------------------------------------
+    def sample_once(self) -> None:
+        before = self.clock()
+        watts = self.gpu.read_power()
+        # The reading belongs to the middle of the call.
+        t = 0.5 * (before + self.clock())
+        with self._lock:
+            self._t.append(t)
+            self._w.append(watts)
+
+    def _run(self) -> None:
+        due = self.clock()
+        try:
+            while not self._stop.is_set():
+                self.sample_once()
+                due += self.period
+                delay = due - self.clock()
+                if delay > 0:
+                    self._stop.wait(delay)
+                else:
+                    due = self.clock()
+        except BaseException as e:
+            self._error = e
+
     def start(self) -> None:
-        if self.clock.is_real:
-            self._stop.clear()
-            self._thread = threading.Thread(target=self._run, name="power-sampler", daemon=True)
-            self._thread.start()
-        else:
-            self.clock.on_advance(self._catch_up)
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="power-sampler", daemon=True)
+        self._thread.start()
 
     def stop(self) -> None:
         if self._thread is not None:
             self._stop.set()
-            self._thread.join(timeout=2.0)
+            self._thread.join()
             self._thread = None
 
-    def _run(self) -> None:
-        next_t = self.clock.now()
-        while not self._stop.is_set():
-            w = self.backend.read_power()
-            self._append(Sample(self.clock.now(), w))
-            next_t += self.period
-            delay = next_t - self.clock.now()
-            if delay > 0:
-                self._stop.wait(delay)
-            else:
-                next_t = self.clock.now()
+    def raise_if_failed(self) -> None:
+        if self._error is not None:
+            raise RuntimeError("power sampling stopped") from self._error
 
-    def _catch_up(self, t_from: float, t_to: float) -> None:
-        while self._next_grid_t <= t_to:
-            if self._next_grid_t > t_from or not self._samples:
-                self._append(Sample(self._next_grid_t, self.backend.read_power()))
-            self._next_grid_t += self.period
+    def __enter__(self) -> Self:
+        self.start()
+        return self
 
-    def _append(self, s: Sample) -> None:
-        with self._lock:
-            self._samples.append(s)
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.stop()
 
     # -- queries -----------------------------------------------------------
-    def samples(self, t0: float = -math.inf, t1: float = math.inf) -> list[Sample]:
+    def window(self, t0: float, t1: float) -> list[tuple[float, float]]:
         with self._lock:
-            return [s for s in self._samples if t0 <= s.t <= t1]
+            i, j = bisect_left(self._t, t0), bisect_right(self._t, t1)
+            return list(zip(self._t[i:j], self._w[i:j], strict=True))
 
-    def mean_power(self, window_s: float, now: float | None = None) -> float | None:
-        now = self.clock.now() if now is None else now
-        vals = [s.watts for s in self.samples(now - window_s, now) if s.watts is not None]
-        if not vals:
-            return None
-        return sum(vals) / len(vals)
+    def mean_power(self, t0: float, t1: float) -> float | None:
+        watts = [w for _, w in self.window(t0, t1)]
+        return sum(watts) / len(watts) if watts else None
+
+    def _segments(self, t0: float, t1: float) -> list[tuple[float, float]]:
+        """(seconds, watts) pieces that cover [t0, t1], each sample held until the next."""
+        pts = self.window(t0, t1)
+        if not pts:
+            return []
+        starts = [t0, *(t for t, _ in pts[1:])]
+        ends = [*(t for t, _ in pts[1:]), t1]
+        return [(b - a, w) for a, b, (_, w) in zip(starts, ends, pts, strict=True)]
 
     def energy_j(self, t0: float, t1: float) -> float | None:
-        """Trapezoid integral of power over [t0, t1]. None if no power was measured."""
-        pts = [(s.t, s.watts) for s in self.samples(t0, t1) if s.watts is not None]
-        if len(pts) < 2:
-            return None
-        e = 0.0
-        for (ta, wa), (tb, wb) in zip(pts, pts[1:], strict=False):
-            e += 0.5 * (wa + wb) * (tb - ta)
-        return e
+        segments = self._segments(t0, t1)
+        return sum(dt * w for dt, w in segments) if segments else None
 
-    def time_over(self, cap: float, t0: float, t1: float) -> float | None:
-        """Seconds during which measured power exceeded `cap`."""
-        pts = [(s.t, s.watts) for s in self.samples(t0, t1) if s.watts is not None]
-        if len(pts) < 2:
-            return None
-        over = 0.0
-        for (ta, wa), (tb, _wb) in zip(pts, pts[1:], strict=False):
-            if wa > cap:
-                over += tb - ta
-        return over
-
-    def peak(self, t0: float, t1: float) -> float | None:
-        vals = [s.watts for s in self.samples(t0, t1) if s.watts is not None]
-        return max(vals) if vals else None
+    def time_over(self, cap_w: float, t0: float, t1: float) -> float | None:
+        """Seconds in [t0, t1] with power above the cap."""
+        segments = self._segments(t0, t1)
+        return sum(dt for dt, w in segments if w > cap_w) if segments else None
