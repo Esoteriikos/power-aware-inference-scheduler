@@ -72,9 +72,11 @@ class Double:
         self.running += 1
         self.peak_running = max(self.peak_running, self.running)
         try:
-            for _ in range(output_tokens):
-                await asyncio.sleep(interval(self.running, self.clock))
-                on_tokens(1)
+            while output_tokens:
+                n = min(8, output_tokens)
+                await asyncio.sleep(n * interval(self.running, self.clock))
+                on_tokens(n)
+                output_tokens -= n
         finally:
             self.running -= 1
 
@@ -85,6 +87,8 @@ class VirtualLoop(asyncio.SelectorEventLoop):
     def __init__(self) -> None:
         super().__init__()
         self._now = 0.0
+        # Timers due within this are fired early; Windows sets it to 15.6 ms before 3.13.
+        self._clock_resolution = 1e-9
         real_select = self._selector.select
 
         def select(timeout: float | None = None):
