@@ -10,7 +10,8 @@ from typing import Any
 from .policies import BASELINES, NAMES
 
 COLUMNS = [
-    ("Cap (W)", "cap_w", "{:.0f}"),
+    ("Cap (W)", "cap", "{}"),
+    ("Requests/s", "rate", "{}"),
     ("Policy", "policy", "{}"),
     ("J/token", "joules_per_token", "{:.3f}"),
     ("p95 latency (s)", "p95_latency_s", "{:.2f}"),
@@ -36,7 +37,9 @@ def load_runs(directory: Path) -> list[dict[str, Any]]:
             runs.append({**data["summary"], "seed": data["workload"]["seed"]})
     if not runs:
         raise FileNotFoundError(f"no run files in {directory}")
-    return sorted(runs, key=lambda r: (r["cap_w"], NAMES.index(r["policy"]), r["seed"]))
+    return sorted(
+        runs, key=lambda r: (r["cap_w"], r["cap"], r["rate"], NAMES.index(r["policy"]), r["seed"])
+    )
 
 
 def table(runs: list[dict[str, Any]]) -> str:
@@ -50,18 +53,45 @@ def table(runs: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def response_table(runs: list[dict[str, Any]]) -> str | None:
+    """How each policy handled every change of cap or rate, if there were any."""
+
+    def cell(value: float | None, form: str) -> str:
+        return "never" if value is None else form.format(value)
+
+    lines = []
+    for r in runs:
+        for s in r["responses"]:
+            unit = "W" if s["kind"] == "cap" else "requests/s"
+            cells = [
+                f"{s['kind']} to {s['value']:g} {unit} at {s['at_s']:g} s",
+                r["policy"],
+                cell(s["settle_s"], "{:.1f}"),
+                f"{s['peak_over_w']:.0f}",
+                f"{s['over_cap_j']:.0f}",
+                "" if s["p95_latency_s"] is None else f"{s['p95_latency_s']:.2f}",
+                str(r["seed"]),
+            ]
+            lines.append("| " + " | ".join(cells) + " |")
+    if not lines:
+        return None
+    titles = ["Change", "Policy", "Under the cap after (s)", "Peak over (W)", "Over cap (J)"]
+    titles += ["p95 latency (s)", "Seed"]
+    return "\n".join(["| " + " | ".join(titles) + " |", "|" + "---|" * len(titles), *lines])
+
+
 def losses(runs: list[dict[str, Any]]) -> list[str]:
     """Every case where a controller is worse than a fixed setting on the same load."""
-    by_key = {(r["cap_w"], r["seed"], r["policy"]): r for r in runs}
+    by_key = {(r["cap"], r["rate"], r["seed"], r["policy"]): r for r in runs}
     found = []
     for r in runs:
         if r["policy"] in BASELINES:
             continue
         for baseline in BASELINES:
-            other = by_key.get((r["cap_w"], r["seed"], baseline))
+            other = by_key.get((r["cap"], r["rate"], r["seed"], baseline))
             if other is None:
                 continue
-            where = f"{r['policy']} at {r['cap_w']:.0f} W, seed {r['seed']}"
+            where = f"{r['policy']} at {r['cap']} W, {r['rate']} requests/s, seed {r['seed']}"
             for key, name, least in LOWER_IS_BETTER:
                 change = r[key] / other[key] - 1
                 if change > least:
@@ -76,4 +106,4 @@ def write_csv(runs: list[dict[str, Any]], path: Path) -> None:
     with path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=list(runs[0]), lineterminator="\n")
         writer.writeheader()
-        writer.writerows(runs)
+        writer.writerows({**r, "responses": json.dumps(r["responses"])} for r in runs)
