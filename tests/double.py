@@ -87,6 +87,8 @@ class VirtualLoop(asyncio.SelectorEventLoop):
     def __init__(self) -> None:
         super().__init__()
         self._now = 0.0
+        # Timers due within this are fired early; Windows sets it to 15.6 ms before 3.13.
+        self._clock_resolution = 1e-9
         real_select = self._selector.select
 
         def select(timeout: float | None = None):
