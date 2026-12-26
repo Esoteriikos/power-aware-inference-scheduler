@@ -26,6 +26,7 @@ class VllmEngine:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.max_model_len: int | None = None
+        self.version: str | None = None
         self._headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self._session: aiohttp.ClientSession | None = None
 
@@ -59,6 +60,9 @@ class VllmEngine:
                 if r.status != 200:
                     raise EngineError(f"{r.url} answered {r.status}: {await r.text()}")
                 models = (await r.json())["data"]
+            async with self._session.get(f"{self.base_url}/version") as r:
+                if r.status == 200:
+                    self.version = (await r.json()).get("version")
         except aiohttp.ClientError as e:
             raise EngineError(f"no vLLM server at {self.base_url}: {e}") from e
         served = {m["id"]: m for m in models}

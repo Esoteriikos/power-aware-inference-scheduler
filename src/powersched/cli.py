@@ -1,0 +1,378 @@
+"""powersched: serve requests through vLLM under a GPU power cap."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import platform
+import signal
+import subprocess
+import sys
+from dataclasses import asdict, replace
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pynvml
+
+from . import __version__
+from .calibrate import sweep
+from .engine import EngineError, VllmEngine
+from .gpu import GpuPermissionError, NvmlGpu
+from .metrics import Summary, summarize
+from .policies import Lookup, Pid, Policy, Static, batch_levels
+from .powermodel import MIN_POINTS, Calibration, Point, PowerModel
+from .report import load_runs, losses, table, write_csv
+from .sampler import PowerSampler
+from .serve import RunResult, Scheduler, ServeConfig
+from .workload import Workload, generate
+
+POLICIES = ["static", "power-limit", "pid", "lookup"]
+
+
+def parse_cap(text: str, default_limit_w: float) -> float:
+    """`250` is watts, `75%` is a share of the GPU's default power limit."""
+    watts = float(text[:-1]) / 100 * default_limit_w if text.endswith("%") else float(text)
+    if watts <= 0:
+        raise ValueError(f"the cap must be above 0 W, got {text}")
+    return watts
+
+
+def _commit() -> str | None:
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", *args], cwd=Path(__file__).parent, text=True, stderr=subprocess.DEVNULL
+        ).strip()
+
+    try:
+        return git("rev-parse", "--short", "HEAD") + ("-dirty" if git("status", "-s") else "")
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def _meta(gpu: NvmlGpu, engine: VllmEngine) -> dict[str, Any]:
+    return {
+        "command": "powersched " + " ".join(sys.argv[1:]),
+        "time": datetime.now(UTC).isoformat(timespec="seconds"),
+        "commit": _commit(),
+        "gpu": gpu.name,
+        "driver": gpu.driver,
+        "default_limit_w": gpu.default_limit_w,
+        "power_source": gpu.power_source,
+        "model": engine.model,
+        "vllm": engine.version,
+        "powersched": __version__,
+        "python": platform.python_version(),
+    }
+
+
+def _workload(args: argparse.Namespace, engine: VllmEngine) -> Workload:
+    return Workload(
+        rate=args.rate,
+        duration_s=args.duration,
+        prompt_tokens=args.prompt_tokens,
+        output_tokens=args.output_tokens,
+        max_total_tokens=engine.max_model_len,
+        seed=args.seed,
+    )
+
+
+def _engine(args: argparse.Namespace) -> VllmEngine:
+    return VllmEngine(args.url, args.model, os.environ.get("VLLM_API_KEY"))
+
+
+def _gpu(args: argparse.Namespace) -> NvmlGpu:
+    return NvmlGpu(args.gpu, levels=args.clock_levels, clock_control=not args.no_clock_control)
+
+
+def require_control(gpu: NvmlGpu, names: list[str]) -> None:
+    """Fail before the first run rather than between two of them."""
+    moves_clock = len(gpu.clock_levels) > 1 and bool({"pid", "lookup", "calibrate"} & set(names))
+    if (moves_clock or "power-limit" in names) and not gpu.can_control():
+        raise GpuPermissionError(
+            "changing the clock or the power limit needs root; use sudo, "
+            "or --no-clock-control without the power-limit policy"
+        )
+
+
+# -- info ------------------------------------------------------------------
+def cmd_info(args: argparse.Namespace) -> int:
+    with _gpu(args) as gpu:
+        low, high = gpu.limit_range_w
+        print(f"GPU            {gpu.name}, driver {gpu.driver}")
+        print(f"Power now      {gpu.read_power():.0f} W, from {gpu.power_source}")
+        print(
+            f"Power limit    default {gpu.default_limit_w:.0f} W, range {low:.0f} to {high:.0f} W"
+        )
+        print(f"Clock levels   {', '.join(map(str, gpu.clock_levels))} MHz")
+        print(f"Energy counter {'yes' if gpu.total_energy_j() is not None else 'no'}")
+        print(f"Can control    {'yes' if gpu.can_control() else 'no, run with sudo'}")
+    return 0
+
+
+# -- calibrate -------------------------------------------------------------
+def describe_fit(model: PowerModel) -> str:
+    return (
+        f"power fit over {model.points} settings: held-out error {model.power_loo_rmse_w:.1f} W "
+        f"(worst {model.power_loo_max_w:.1f} W), clock exponent {model.exponent:g}\n"
+        f"token interval: held-out error {1000 * model.interval_loo_rmse_s:.2f} ms"
+    )
+
+
+async def _calibrate(args: argparse.Namespace, gpu: NvmlGpu) -> Calibration:
+    def show(p: Point) -> None:
+        print(
+            f"batch {p.batch:4d}  {p.clock:5d} MHz  {p.watts:6.1f} W  {p.tokens_per_s:7.0f} tok/s",
+            flush=True,
+        )
+
+    async with _engine(args) as engine:
+        workload = _workload(args, engine)
+        with PowerSampler(gpu, args.hz) as sampler:
+            points = await sweep(
+                engine,
+                gpu,
+                sampler,
+                workload,
+                batch_levels(args.max_batch),
+                gpu.clock_levels,
+                seconds=args.seconds,
+                settle_s=args.settle,
+                report=show,
+            )
+        meta = {**_meta(gpu, engine), "workload": asdict(workload)}
+    return Calibration(points, PowerModel.fit(points), meta)
+
+
+def cmd_calibrate(args: argparse.Namespace) -> int:
+    with _gpu(args) as gpu:
+        require_control(gpu, ["calibrate"])
+        settings = len(batch_levels(args.max_batch)) * len(gpu.clock_levels)
+        if settings < MIN_POINTS:
+            raise ValueError(
+                f"{settings} settings are too few to fit, at least {MIN_POINTS} are needed; "
+                "raise --max-batch or --clock-levels"
+            )
+        calibration = asyncio.run(_calibrate(args, gpu))
+    calibration.save(args.calibration)
+    print(describe_fit(calibration.model))
+    print(f"wrote {args.calibration}")
+    return 0
+
+
+# -- run and compare -------------------------------------------------------
+def check_calibration(meta: dict[str, Any], gpu: str, model: str | None, load: Workload) -> None:
+    """A fit describes one GPU, one model and one mix of prompt and output lengths."""
+    for key, now in (("gpu", gpu), ("model", model)):
+        if meta[key] != now:
+            raise ValueError(f"the calibration is for {key} {meta[key]}, this run uses {now}")
+    for key in ("prompt_tokens", "output_tokens"):
+        measured, now = meta["workload"][key], getattr(load, key)
+        if not 0.5 <= now / measured <= 2:
+            raise ValueError(f"the calibration used {key}={measured}, this run {now}; recalibrate")
+
+
+def _policy(name: str, args: argparse.Namespace, gpu: NvmlGpu, fit: PowerModel | None) -> Policy:
+    if name == "pid":
+        return Pid(args.max_batch, gpu.clock_levels, margin=args.margin)
+    if name == "lookup":
+        assert fit is not None
+        return Lookup(args.max_batch, gpu.clock_levels, fit, args.p95_target, margin=args.margin)
+    return Static(args.max_batch, gpu.clock_levels, driver_limit=name == "power-limit")
+
+
+def _write_run(
+    path: Path,
+    meta: dict[str, Any],
+    workload: Workload,
+    result: RunResult,
+    summary: Summary,
+    sampler: PowerSampler,
+) -> None:
+    start = result.started
+
+    def since(t: float | None) -> float | None:
+        return None if t is None else round(t - start, 4)
+
+    data = {
+        "meta": meta,
+        "workload": asdict(workload),
+        "summary": asdict(summary),
+        "decisions": [asdict(d) for d in result.decisions],
+        "requests": [
+            {
+                "arrived": since(r.arrived),
+                "admitted": since(r.admitted),
+                "first_token": since(r.first_token),
+                "finished": since(r.finished),
+                "prompt_tokens": len(r.request.prompt),
+                "output_tokens": r.tokens,
+                "error": r.error,
+            }
+            for r in result.records
+        ],
+        "power": [[since(t), round(w, 1)] for t, w in sampler.window(start, result.ended)],
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data) + "\n", encoding="utf-8")
+
+
+async def _runs(
+    args: argparse.Namespace, gpu: NvmlGpu, names: list[str], caps: list[float], seeds: list[int]
+) -> int:
+    failed = 0
+    require_control(gpu, names)
+    async with _engine(args) as engine:
+        base = _workload(args, engine)
+        fit = None
+        if "lookup" in names:
+            if not args.calibration.exists():
+                raise FileNotFoundError(
+                    f"{args.calibration} not found; run `powersched calibrate` first"
+                )
+            calibration = Calibration.load(args.calibration)
+            check_calibration(calibration.meta, gpu.name, engine.model, base)
+            fit = calibration.model
+        if "power-limit" in names:
+            low, high = gpu.limit_range_w
+            outside = [f"{c:.0f}" for c in caps if not low <= c <= high]
+            if outside:
+                raise ValueError(
+                    f"power-limit cannot enforce {', '.join(outside)} W; "
+                    f"this GPU allows {low:.0f} to {high:.0f} W"
+                )
+        # Built before the first run, so a bad option does not surface an hour in.
+        plan = [(c, s, _policy(n, args, gpu, fit)) for s in seeds for c in caps for n in names]
+        for i, (cap, seed, policy) in enumerate(plan):
+            if i:
+                await asyncio.sleep(args.cooldown)
+            workload = replace(base, seed=seed)
+            config = ServeConfig(cap, args.interval, expected_output=args.output_tokens)
+            try:
+                with PowerSampler(gpu, args.hz) as sampler:
+                    await asyncio.sleep(1)
+                    scheduler = Scheduler(engine, gpu, sampler, policy, config)
+                    result = await scheduler.run(generate(workload))
+            finally:
+                gpu.restore()
+            summary = summarize(result, sampler, args.p95_target)
+            path = args.out / f"{policy.name}-{cap:.0f}w-seed{seed}.json"
+            _write_run(path, _meta(gpu, engine), workload, result, summary, sampler)
+            print(
+                f"{policy.name:12s} cap {cap:.0f} W  {summary.joules_per_token:.3f} J/token  "
+                f"p95 {summary.p95_latency_s:.2f} s  over cap {summary.over_cap_share:.1%}  "
+                f"{summary.tokens_per_s:.0f} tok/s  failed {summary.failed}  {path}",
+                flush=True,
+            )
+            failed += summary.failed
+    return failed
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    with _gpu(args) as gpu:
+        cap = parse_cap(args.cap, gpu.default_limit_w)
+        failed = asyncio.run(_runs(args, gpu, [args.policy], [cap], [args.seed]))
+    return 1 if failed else 0
+
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    names = args.policies.split(",")
+    unknown = set(names) - set(POLICIES)
+    if unknown:
+        raise ValueError(f"unknown policies {sorted(unknown)}; choose from {POLICIES}")
+    seeds = [args.seed + i for i in range(args.repeats)]
+    with _gpu(args) as gpu:
+        caps = [parse_cap(c, gpu.default_limit_w) for c in args.caps.split(",")]
+        failed = asyncio.run(_runs(args, gpu, names, caps, seeds))
+    print()
+    cmd_table(args)
+    return 1 if failed else 0
+
+
+def cmd_table(args: argparse.Namespace) -> int:
+    runs = load_runs(args.out)
+    print(table(runs))
+    worse = losses(runs)
+    if worse:
+        print("\nWhere a controller is worse than a fixed setting:")
+        print("\n".join(f"- {line}" for line in worse))
+    write_csv(runs, args.out / "summary.csv")
+    return 0
+
+
+# -- arguments -------------------------------------------------------------
+def build_parser() -> argparse.ArgumentParser:
+    fmt = argparse.ArgumentDefaultsHelpFormatter
+    gpu = argparse.ArgumentParser(add_help=False)
+    gpu.add_argument("--gpu", type=int, default=0, help="NVML device index")
+    gpu.add_argument("--clock-levels", type=int, default=6, help="clock settings to use")
+    gpu.add_argument(
+        "--no-clock-control", action="store_true", help="change the batch only; needs no root"
+    )
+
+    load = argparse.ArgumentParser(add_help=False)
+    url = os.environ.get("VLLM_URL", "http://127.0.0.1:8000")
+    load.add_argument("--url", default=url, help="vLLM server; also VLLM_URL")
+    load.add_argument("--model", help="served model name; the server's first model if not given")
+    load.add_argument("--max-batch", type=int, default=128, help="at most vLLM's --max-num-seqs")
+    load.add_argument("--rate", type=float, default=4.0, help="mean requests per second")
+    load.add_argument("--duration", type=float, default=120.0, help="seconds of arrivals")
+    load.add_argument("--prompt-tokens", type=int, default=512, help="mean prompt length")
+    load.add_argument("--output-tokens", type=int, default=256, help="mean output length")
+    load.add_argument("--seed", type=int, default=1, help="workload seed")
+    load.add_argument("--hz", type=float, default=10.0, help="power samples per second")
+    load.add_argument("--calibration", type=Path, default=Path("results/calibration.json"))
+
+    serve = argparse.ArgumentParser(add_help=False)
+    serve.add_argument("--p95-target", type=float, default=10.0, help="latency bound in seconds")
+    serve.add_argument("--margin", type=float, default=0.03, help="least headroom, share of cap")
+    serve.add_argument("--interval", type=float, default=0.5, help="seconds between decisions")
+    serve.add_argument("--cooldown", type=float, default=15.0, help="idle seconds between runs")
+    serve.add_argument("--out", type=Path, default=Path("results/runs"), help="run directory")
+
+    parser = argparse.ArgumentParser(prog="powersched", description=__doc__)
+    parser.add_argument("--version", action="version", version=__version__)
+    sub = parser.add_subparsers(required=True, metavar="command")
+
+    def add(name: str, fn, parents, text: str) -> argparse.ArgumentParser:
+        p = sub.add_parser(name, parents=parents, help=text, description=text, formatter_class=fmt)
+        p.set_defaults(fn=fn)
+        return p
+
+    add("info", cmd_info, [gpu], "show the GPU's power readings, limits and clocks")
+    p = add("calibrate", cmd_calibrate, [gpu, load], "measure batch and clock settings, fit power")
+    p.add_argument("--seconds", type=float, default=8.0, help="measured time per setting")
+    p.add_argument("--settle", type=float, default=2.0, help="wait before measuring a setting")
+    p = add("run", cmd_run, [gpu, load, serve], "serve one workload with one policy")
+    p.add_argument("--policy", choices=POLICIES, default="lookup")
+    p.add_argument("--cap", required=True, help="watts, or a share of the default limit: 75%%")
+    p = add("compare", cmd_compare, [gpu, load, serve], "every policy at every cap, same workload")
+    p.add_argument("--caps", default="50%,65%,80%", help="comma list, as for run --cap")
+    p.add_argument("--policies", default=",".join(POLICIES))
+    p.add_argument("--repeats", type=int, default=1, help="workload seeds per setting")
+    p = add("table", cmd_table, [], "print the table for a run directory, write summary.csv")
+    p.add_argument("out", type=Path, nargs="?", default=Path("results/runs"))
+    return parser
+
+
+def _terminate(signum: int, frame: object) -> None:
+    # Raise, so that context managers restore the GPU. The default action would not.
+    raise SystemExit(128 + signum)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    signal.signal(signal.SIGTERM, _terminate)
+    try:
+        return args.fn(args)
+    except pynvml.NVMLError as e:
+        print(f"powersched: NVML: {e}", file=sys.stderr)
+    except (EngineError, OSError, ValueError, RuntimeError) as e:
+        print(f"powersched: {e}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
