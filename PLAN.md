@@ -2,126 +2,51 @@
 
 From the roadmap in `Github_Updates/github-roadmap.md`. Standards in `Github_Updates/projects/STANDARDS.md`.
 
-### `power-aware-inference-scheduler` (backlog)
+**Key features:** power caps, delay targets, joules per request.
 
-**Key features:** Power caps, delay targets, joules per request
+## Status
+
+**Level 1 code is complete. Level 1 is not closed, because nothing has run on a GPU yet.** (2026-12-26)
+
+- Covered by tests: policies, power model, scheduler loop, metrics, CLI, the vLLM client against a local server that streams in vLLM's format, and the NVML class against a recording stand-in for the library.
+- Not yet run: NVML on real hardware, the client against a real `vllm serve`, and any measurement. `results/` is empty.
+- Level 2 commands are ready (`calibrate`, `compare`). The README rows wait for them.
+
+To close level 1, on a CUDA machine with vLLM running:
+
+1. `sudo VLLM_URL=http://127.0.0.1:8000 .venv/bin/pytest -m gpu`
+2. The README quickstart.
+3. Check that `calibrate` reports a held-out error below about 5% of mean power. If not, the features in `powermodel.py` are wrong for that GPU.
+
+To close level 2: commit `results/calibration.json` and `results/runs/`, fill the README table, and add the list of losses that `compare` prints. Use `--repeats 3` before claiming a difference of a few percent.
 
 ## The question
 
-Under a power cap, how should inference requests be batched and the device
-clock (or, on a CPU, the thread count) be set so that a p95 latency target is
-met with the fewest joules per token?
+Under a power cap, how should requests be batched and clocks set so that a p95 latency target is met with the fewest joules per token?
 
-Power is the binding constraint in new datacenter builds: racks are provisioned
-for a cap, not for peak GPU draw. A serving node that exceeds its cap is
-throttled by firmware at the worst time. A node that leaves power unused wastes
-the cap it was given. Batching raises tokens per joule but raises per-request
-latency; lowering the clock cuts power faster than it cuts throughput for
-memory-bound decode steps. The scheduler has to pick both knobs together, inside
-the cap, against a latency bound.
+## Baselines
 
-## Baseline
-
-Fixed batch size (the largest that fits), default clocks, no awareness of the
-cap. This is what a stock serving engine does. Its power is whatever the
-workload produces; when it exceeds the cap the device throttles itself and the
-scheduler does not know.
-
-The baseline numbers reported are joules per token, p95 latency, throughput and
-time over cap, measured with the same sampler and the same workload as every
-policy.
+1. `static`: fixed batch limit, default clocks. What a server does when nobody told it about the cap.
+2. `power-limit`: the same, with the driver's power limit set to the cap. This is what an operator would do today, and is the one to beat.
 
 ## The hard problem
 
-Two pieces:
+1. **A power model accurate enough to schedule against.** Power saturates with batch size and rises faster than linearly with the clock. The controller asks about settings between the measured ones, so the error that matters is the held-out one.
+2. **A controller that reacts within the cap.** The clock acts in milliseconds. The batch limit acts as requests finish, over seconds.
 
-1. **A power model accurate enough to schedule against.** Power depends on batch
-   size, tokens per second and clock, and the dependence is not linear (decode
-   is memory-bound, so power saturates with batch size; dynamic power scales
-   roughly with frequency times voltage squared). The model is fitted from a
-   calibration sweep on the running backend and stored with its error. If the
-   fit error is larger than the headroom under the cap, the controller cannot
-   use the model and has to fall back to feedback.
+## Levels
 
-2. **A controller that reacts within the cap.** Power is sampled at 10 Hz;
-   batch size changes take effect only at the next decode step. A pure feedback
-   controller (PID on measured power) oscillates or lags when load changes.
-   A pure model lookup is fast but trusts the fit. The design question is how to
-   combine them and how much headroom to reserve.
-
-## Backends
-
-There is no GPU on the development machine, so the controller is written
-against a pluggable power backend. A backend reports watts, runs one decode
-step for a batch, and exposes the knobs it has.
-
-- `simulated`: an analytic GPU power and latency model with parameters taken from
-  published A100 measurements of LLM inference under frequency locking and
-  power capping (Patel et al., "Characterizing Power Management Opportunities
-  for LLMs in the Cloud", ASPLOS 2024). Deterministic, used by the tests and
-  for any result that cannot be measured here. Every result from it is
-  labelled simulated.
-- `cpu`: a small language model (SmolLM2-135M-Instruct, int8 ONNX) run with
-  ONNX Runtime on the CPU. The knob is the thread count. Power comes from the
-  first available provider:
-  - `lhm`: LibreHardwareMonitor's web server JSON (`CPU Package` power from
-    RAPL MSRs). Needs LibreHardwareMonitor running as administrator.
-  - `battery`: the Windows battery discharge rate from
-    `CallNtPowerInformation(SystemBatteryState)`. Whole-system watts, only
-    while unplugged, about 1 Hz update.
-  - `rapl`: Linux `/sys/class/powercap/intel-rapl:0/energy_uj` (root, or
-    readable sysfs).
-  - If none is available, the backend still runs the model and reports no
-    power; metrics that need power are reported as missing, never estimated.
-- `nvml`: interface for a real GPU through NVML (power, SM clock lock, power
-  limit). Written against the NVML API, untested here.
-
-## Done means
-
-Level 1 (works): `powersched run --backend simulated --policy lookup --cap 250`
-runs a Poisson workload for a fixed duration and prints joules per token, p95
-latency, throughput and time over cap. Calibration, fit, controller, metrics and
-tests on the simulated backend with known curves; CI green; README in the
-STANDARDS layout with real output.
-
-Level 2 (measured): joules per token and p95 latency for each policy (static,
-PID, lookup) at several caps against the fixed-batch baseline, in `results/`
-with the command, and the README says where the controller loses.
-
-Level 3 (hard part): the fit is validated against held-out operating points;
-the controller's headroom and update interval are chosen from measured
-reaction time, with tests that show each choice helps.
-
-Level 4 (proven): load steps, cap steps, backend faults (sampler stall, stale
-power); limits stated; write-up.
+1. **Works.** `calibrate`, `run` and `compare` complete on a GPU with vLLM. Unit tests and CI are green.
+2. **Measured.** Joules per token, p95 latency and time over cap for each policy at three caps, against both baselines, with the losses listed.
+3. **Hard part.** Fit checked on settings outside the grid. Reaction time to a load step and a cap step measured for each knob. Each design choice (full-batch check, error-based headroom, hold after a violation) switched off in turn to show what it contributes.
+4. **Proven.** Faults: sampler stall, stale power, server restart, permission lost during a run. A long run with changing load. Write-up.
 
 ## Decisions
 
-- 2026-12-25: Thread count stands in for clock on the CPU backend. Windows
-  needs administrator rights to change processor power states, and this
-  session has none; threads change power in the same direction and are
-  available to the process itself.
-- 2026-12-25: CPU power measurement on this laptop (Intel Core Ultra 7 155U,
-  Windows 11, no administrator rights). Tried: Intel Power Gadget (discontinued,
-  never supported Meteor Lake); the Windows `Power Meter` performance counter
-  set (present, but it has no instances, so no Energy Meter Interface device);
-  LibreHardwareMonitor (not installed; needs administrator rights for its
-  driver); RAPL in WSL (the only distribution is docker-desktop and WSL2 does
-  not expose RAPL). What works without administrator rights is the battery
-  discharge rate while unplugged, so that is the default `cpu` provider on
-  Windows, with LibreHardwareMonitor's web server as the preferred one when it
-  is running.
-- 2026-12-25: SmolLM2-135M-Instruct int8 ONNX (137 MB) as the CPU model. Small
-  enough to download in CI-like time and to drive the CPU over a range of
-  power with batch and thread changes. llama-cpp-python has no Python 3.13
-  Windows wheel and there is no C compiler here, so ONNX Runtime.
-- 2026-12-25: Power is sampled by a thread at 10 Hz into a ring buffer with
-  wall-clock timestamps; request events carry the same clock. Joules are the
-  trapezoid integral of the samples over the window.
-
-## Levels follow `STANDARDS.md`
-
-1. **Works**: one command runs the smallest honest version end to end.
-2. **Measured**: compared with the obvious existing tool, numbers in README.
-3. **Hard part**: own design for the difficult piece, with tests.
-4. **Proven**: failure and load tests, limits, write-up.
+- **2026-12-26: NVML and vLLM only.** The first version had an ONNX Runtime backend and an analytic GPU model as product features. Both were removed. A double with a known power curve lives in `tests/double.py`.
+- **2026-12-26: vLLM over HTTP.** The batch knob is a limit on requests in flight, so no engine internals are used. The client was written against the source of vLLM 0.36.0. One stream chunk can hold several tokens, so tokens are counted from the server's running usage total.
+- **2026-12-26: clock as a range.** The lock runs from the lowest supported clock to the chosen level, so an idle GPU can still slow down. The top level removes the lock, which makes it the same as the baseline.
+- **2026-12-26: power source.** The instantaneous NVML field first, `nvmlDeviceGetPowerUsage` otherwise. Each run file records which one was used, because the second is a one-second average on Ampere (except GA100) and newer.
+- **2026-12-26: PID steps down at once.** On the test double, a plain PID was over a 180 W cap in 41 of its last 50 readings. The ladder's steps are coarse, and a small excess gives a small error.
+- **2026-12-26: `lookup` checks the full batch.** Checking the running batch would be faster at light load, but a burst could cross the cap before the next decision. To be measured at level 3.
+- **Background.** Patel et al., "Characterizing Power Management Opportunities for LLMs in the Cloud", ASPLOS 2024 (doi:10.1145/3620666.3651329). On A100, locking the clock saved up to 20% of peak power for up to 7% of performance, and prompt processing reached or passed the board's rated power while token generation drew less. Hence the clock as the fast knob, and the warning about prompt peaks.
