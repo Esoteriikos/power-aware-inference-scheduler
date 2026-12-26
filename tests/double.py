@@ -23,7 +23,7 @@ def power(batch: float, clock: int) -> float:
     return 80 + phi**2 * (70 + 50 * math.log1p(batch))
 
 
-def grid(batches=(1, 4, 16, 32, 64), noise: Callable[[], float] = lambda: 0.0) -> list[Point]:
+def grid(batches=(1, 2, 4, 8, 16, 32, 64), noise: Callable[[], float] = lambda: 0.0) -> list[Point]:
     return [
         Point(b, c, power(b, c) + noise(), 1.0, b / interval(b, c), 5.0, 50)
         for c in CLOCKS

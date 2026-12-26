@@ -81,6 +81,16 @@ def test_pid_lowers_the_clock_before_the_batch():
     )
 
 
+def test_lookup_checks_smaller_batches_too():
+    """On some GPUs a half-full batch draws more than a full one."""
+    points = [dataclasses.replace(p, watts=p.watts + (150 if p.batch == 8 else 0)) for p in grid()]
+    model = PowerModel.fit(points)
+    s = Lookup(64, CLOCKS, dataclasses.replace(model, power_error_w=0.0), 8.0).decide(
+        seen(cap_w=260, queued=1000)
+    )
+    assert max(model.power(b, s.clock) for b in range(1, s.batch + 1)) <= 260
+
+
 @pytest.mark.parametrize("cap", [180, 220, 260, 300, 400])
 def test_lookup_is_safe_even_when_the_batch_fills(cap):
     p = lookup()
@@ -139,7 +149,7 @@ def test_lookup_backs_off_when_the_model_is_too_low():
 
 
 def test_lookup_keeps_more_headroom_for_a_worse_model():
-    rough = dataclasses.replace(MODEL, power_loo_rmse_w=30.0)
+    rough = dataclasses.replace(MODEL, power_error_w=30.0)
     s = Lookup(64, CLOCKS, rough, 8.0).decide(seen(cap_w=300, queued=1000))
     assert MODEL.power(s.batch, s.clock) <= 240
 
