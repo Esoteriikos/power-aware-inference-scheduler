@@ -85,8 +85,8 @@ def test_calibrate_writes_a_fit(machine, tmp_path, capsys):
     args = [*SHORT[:-2], "--seconds", "0.3", "--settle", "0.1", "--calibration", "new.json"]
     args[args.index("64")] = "4"
     assert main(["calibrate", *args]) == 0
-    assert Calibration.load(tmp_path / "new.json").model.points == 9
-    assert "held-out error" in capsys.readouterr().out
+    assert Calibration.load(tmp_path / "new.json").model.batches == (1, 2, 4)
+    assert "left out: power" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
@@ -114,10 +114,9 @@ def test_missing_root_is_reported_before_the_first_run(machine, tmp_path, capsys
     assert main(["run", "--policy", "pid", "--cap", "240", *SHORT]) == 0
 
 
-def test_too_few_settings_are_refused_before_measuring(machine, capsys):
-    machine.clock_levels = CLOCKS[-1:]
-    assert main(["calibrate", *SHORT[:-2]]) == 1
-    assert "7 settings are too few" in capsys.readouterr().err
+def test_too_few_batch_sizes_are_refused_before_measuring(machine, capsys):
+    assert main(["calibrate", *SHORT[:-4], "--max-batch", "2"]) == 1
+    assert "fewer than 3 sizes" in capsys.readouterr().err
     assert machine.peak_running == 0
 
 

@@ -23,7 +23,7 @@ from .engine import EngineError, VllmEngine
 from .gpu import GpuPermissionError, NvmlGpu
 from .metrics import Summary, summarize
 from .policies import Lookup, Pid, Policy, Static, batch_levels
-from .powermodel import MIN_POINTS, Calibration, Point, PowerModel
+from .powermodel import MIN_BATCHES, Calibration, Point, PowerModel
 from .report import load_runs, losses, table, write_csv
 from .sampler import PowerSampler
 from .serve import RunResult, Scheduler, ServeConfig
@@ -115,9 +115,9 @@ def cmd_info(args: argparse.Namespace) -> int:
 # -- calibrate -------------------------------------------------------------
 def describe_fit(model: PowerModel) -> str:
     return (
-        f"power fit over {model.points} settings: held-out error {model.power_loo_rmse_w:.1f} W "
-        f"(worst {model.power_loo_max_w:.1f} W), clock exponent {model.exponent:g}\n"
-        f"token interval: held-out error {1000 * model.interval_loo_rmse_s:.2f} ms"
+        f"{len(model.batches)} batch sizes at {len(model.clocks)} clocks. "
+        f"Error at a batch size left out: power {model.power_error_w:.1f} W "
+        f"(worst {model.power_error_max_w:.1f} W), token interval {model.interval_error:.1%}"
     )
 
 
@@ -149,12 +149,8 @@ async def _calibrate(args: argparse.Namespace, gpu: NvmlGpu) -> Calibration:
 def cmd_calibrate(args: argparse.Namespace) -> int:
     with _gpu(args) as gpu:
         require_control(gpu, ["calibrate"])
-        settings = len(batch_levels(args.max_batch)) * len(gpu.clock_levels)
-        if settings < MIN_POINTS:
-            raise ValueError(
-                f"{settings} settings are too few to fit, at least {MIN_POINTS} are needed; "
-                "raise --max-batch or --clock-levels"
-            )
+        if len(batch_levels(args.max_batch)) < MIN_BATCHES:
+            raise ValueError(f"--max-batch {args.max_batch} gives fewer than {MIN_BATCHES} sizes")
         calibration = asyncio.run(_calibrate(args, gpu))
     calibration.save(args.calibration)
     print(describe_fit(calibration.model))
@@ -342,7 +338,9 @@ def build_parser() -> argparse.ArgumentParser:
         return p
 
     add("info", cmd_info, [gpu], "show the GPU's power readings, limits and clocks")
-    p = add("calibrate", cmd_calibrate, [gpu, load], "measure batch and clock settings, fit power")
+    p = add(
+        "calibrate", cmd_calibrate, [gpu, load], "measure power and speed at each batch and clock"
+    )
     p.add_argument("--seconds", type=float, default=8.0, help="measured time per setting")
     p.add_argument("--settle", type=float, default=2.0, help="wait before measuring a setting")
     p = add("run", cmd_run, [gpu, load, serve], "serve one workload with one policy")

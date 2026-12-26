@@ -1,28 +1,24 @@
-"""Power and speed as functions of batch size and clock, fitted to measured points.
+"""Power and speed at any batch size and clock, read off a measured grid.
 
-With phi = clock / highest clock and tps = output tokens per second:
+Between two measured batch sizes, power is interpolated over the logarithm of the
+batch and the time between tokens over the batch itself. A fitted formula was the
+first choice and was replaced: on published H100 and B200 measurements it misses
+held-out batch sizes by more (`scripts/check_published_curves.py`).
 
-    watts = w0 + w1*phi^k + w2*log(1+b) + w3*phi^k*log(1+b) + w4*b + w5*tps/1000
-    seconds between a request's tokens = a0 + a1*b + a2/phi + a3*b/phi
-
-Power rises with the clock faster than linearly once voltage rises with it, and
-where that starts differs between GPUs. The exponent k is therefore chosen from
-the data, by leave-one-out error. That error is what the controller uses as its
-headroom, because it asks about settings between the measured ones.
+The error is measured the same way: each interior batch size is predicted from the
+others. The controller uses it as headroom.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Self
 
 import numpy as np
 
-EXPONENTS = (1.0, 2.0, 3.0)
-MIN_POINTS = 8
+MIN_BATCHES = 3
 
 
 @dataclass(frozen=True)
@@ -42,65 +38,52 @@ class Point:
         return self.batch / self.tokens_per_s
 
 
-def _power_features(phi: np.ndarray, b: np.ndarray, tps: np.ndarray, k: float) -> np.ndarray:
-    log_b = np.log1p(b)
-    clock = phi**k
-    return np.column_stack([np.ones_like(phi), clock, log_b, clock * log_b, b, tps / 1000.0])
-
-
-def _interval_features(phi: np.ndarray, b: np.ndarray) -> np.ndarray:
-    return np.column_stack([np.ones_like(phi), b, 1.0 / phi, b / phi])
-
-
-def _solve(x: np.ndarray, y: np.ndarray) -> np.ndarray:
-    return np.linalg.lstsq(x, y, rcond=None)[0]
-
-
-def _leave_one_out(x: np.ndarray, y: np.ndarray) -> np.ndarray:
-    """Error at each point from a fit that did not see it."""
-    errors = []
-    for i in range(len(y)):
-        keep = np.arange(len(y)) != i
-        errors.append(y[i] - x[i] @ _solve(x[keep], y[keep]))
-    return np.asarray(errors)
-
-
-def _rms(v: np.ndarray) -> float:
-    return float(np.sqrt(np.mean(np.square(v))))
+def _rms(values: list[float]) -> float:
+    return float(np.sqrt(np.mean(np.square(values))))
 
 
 @dataclass(frozen=True)
 class PowerModel:
-    clock_max: int
-    clock_min: int
-    batch_max: int
-    exponent: float
-    power_coef: tuple[float, ...]
-    interval_coef: tuple[float, ...]
-    power_rmse_w: float
-    power_loo_rmse_w: float
-    power_loo_max_w: float
-    interval_rmse_s: float
-    interval_loo_rmse_s: float
-    points: int
+    batches: tuple[int, ...]
+    clocks: tuple[int, ...]
+    # One row per clock, one column per batch.
+    watts: tuple[tuple[float, ...], ...]
+    intervals: tuple[tuple[float, ...], ...]
+    power_error_w: float
+    power_error_max_w: float
+    interval_error: float  # as a fraction
+
+    @property
+    def batch_max(self) -> int:
+        return self.batches[-1]
+
+    @property
+    def clock_max(self) -> int:
+        return self.clocks[-1]
+
+    @property
+    def clock_min(self) -> int:
+        return self.clocks[0]
+
+    def _between_clocks(self, by_clock: list[float], clock: int) -> float:
+        return float(np.interp(clock, self.clocks, by_clock))
 
     def interval(self, batch: float, clock: int) -> float:
         """Seconds between two tokens of one request."""
-        phi = clock / self.clock_max
-        a = self.interval_coef
-        return max(1e-4, a[0] + a[1] * batch + a[2] / phi + a[3] * batch / phi)
+        rows = [float(np.interp(batch, self.batches, row)) for row in self.intervals]
+        return self._between_clocks(rows, clock)
 
     def tokens_per_s(self, batch: float, clock: int) -> float:
         return batch / self.interval(batch, clock)
 
     def power(self, batch: float, clock: int) -> float:
-        features = _power_features(
-            np.asarray([clock / self.clock_max]),
-            np.asarray([float(batch)]),
-            np.asarray([self.tokens_per_s(batch, clock)]),
-            self.exponent,
-        )
-        return float(features[0] @ np.asarray(self.power_coef))
+        log_b = np.log(max(batch, self.batches[0]))
+        rows = [float(np.interp(log_b, np.log(self.batches), row)) for row in self.watts]
+        return self._between_clocks(rows, clock)
+
+    def worst_power(self, limit: int, clock: int) -> float:
+        """Highest power at any batch up to `limit`. A smaller batch can draw more."""
+        return max(self.power(b, clock) for b in [*(b for b in self.batches if b < limit), limit])
 
     def running_batch(self, tokens_per_s: float, limit: int, clock: int) -> float:
         """Batch at which the GPU keeps up with the demand, at most `limit`.
@@ -121,41 +104,40 @@ class PowerModel:
 
     @classmethod
     def fit(cls, points: list[Point]) -> Self:
-        if len(points) < MIN_POINTS:
-            raise ValueError(f"need at least {MIN_POINTS} calibration points, got {len(points)}")
-        clock_max = max(p.clock for p in points)
-        phi = np.asarray([p.clock / clock_max for p in points])
-        b = np.asarray([float(p.batch) for p in points])
-        tps = np.asarray([p.tokens_per_s for p in points])
-        watts = np.asarray([p.watts for p in points])
-        interval = np.asarray([p.token_interval_s for p in points])
+        batches = sorted({p.batch for p in points})
+        clocks = sorted({p.clock for p in points})
+        if len(batches) < MIN_BATCHES:
+            raise ValueError(f"need at least {MIN_BATCHES} batch sizes, got {len(batches)}")
+        at = {(p.clock, p.batch): p for p in points}
+        missing = [(c, b) for c in clocks for b in batches if (c, b) not in at]
+        if missing:
+            raise ValueError(f"no measurement for clock and batch {missing}")
+        watts = [[at[c, b].watts for b in batches] for c in clocks]
+        intervals = [[at[c, b].token_interval_s for b in batches] for c in clocks]
 
-        def loo(k: float) -> np.ndarray:
-            return _leave_one_out(_power_features(phi, b, tps, k), watts)
-
-        k = min(EXPONENTS, key=lambda e: _rms(loo(e)))
-        x, xi = _power_features(phi, b, tps, k), _interval_features(phi, b)
-        coef, interval_coef = _solve(x, watts), _solve(xi, interval)
-        held_out = loo(k)
+        power_errors, interval_errors = [], []
+        log_b = np.log(batches)
+        for w, t in zip(watts, intervals, strict=True):
+            for i in range(1, len(batches) - 1):
+                keep = np.arange(len(batches)) != i
+                guess = np.interp(log_b[i], log_b[keep], np.asarray(w)[keep])
+                power_errors.append(float(guess - w[i]))
+                guess = np.interp(batches[i], np.asarray(batches)[keep], np.asarray(t)[keep])
+                interval_errors.append(float(guess / t[i] - 1))
         return cls(
-            clock_max=clock_max,
-            clock_min=min(p.clock for p in points),
-            batch_max=max(p.batch for p in points),
-            exponent=k,
-            power_coef=tuple(float(v) for v in coef),
-            interval_coef=tuple(float(v) for v in interval_coef),
-            power_rmse_w=_rms(watts - x @ coef),
-            power_loo_rmse_w=_rms(held_out),
-            power_loo_max_w=float(np.max(np.abs(held_out))),
-            interval_rmse_s=_rms(interval - xi @ interval_coef),
-            interval_loo_rmse_s=_rms(_leave_one_out(xi, interval)),
-            points=len(points),
+            batches=tuple(batches),
+            clocks=tuple(clocks),
+            watts=tuple(map(tuple, watts)),
+            intervals=tuple(map(tuple, intervals)),
+            power_error_w=_rms(power_errors),
+            power_error_max_w=max(map(abs, power_errors)),
+            interval_error=_rms(interval_errors),
         )
 
 
 @dataclass(frozen=True)
 class Calibration:
-    """Measured points, the fit, and the conditions both hold for."""
+    """Measured points, the model, and the conditions both hold for."""
 
     points: list[Point]
     model: PowerModel
@@ -168,9 +150,6 @@ class Calibration:
     @classmethod
     def load(cls, path: Path) -> Self:
         data = json.loads(path.read_text(encoding="utf-8"))
-        tuples: Callable[[Any], Any] = lambda v: tuple(v) if isinstance(v, list) else v  # noqa: E731
-        return cls(
-            points=[Point(**p) for p in data["points"]],
-            model=PowerModel(**{k: tuples(v) for k, v in data["model"].items()}),
-            meta=data["meta"],
-        )
+        points = [Point(**p) for p in data["points"]]
+        # Rebuilt from the points, so the file cannot hold a model that disagrees with them.
+        return cls(points=points, model=PowerModel.fit(points), meta=data["meta"])

@@ -141,8 +141,9 @@ class Pid:
 class Lookup:
     """The cheapest setting the fitted model says is safe and fast enough.
 
-    A setting is safe when its power with a full batch is under the cap less the
-    headroom, because the queue can fill the batch at any time. Among safe settings
+    A setting is safe when its power is under the cap less the headroom at every batch
+    up to its limit, because the queue can fill the batch at any time and a GPU can draw
+    more at a smaller batch than at a larger one. Among safe settings
     that keep up with the demand and meet the latency target, it takes the lowest
     power at the batch the demand produces. The token rate is set by the arrivals,
     so the lowest power is also the fewest joules per token.
@@ -173,12 +174,12 @@ class Lookup:
             raise ValueError(f"clocks {outside} are outside the calibrated range")
         self.model, self.target, self.margin, self.max_load = model, p95_target_s, margin, max_load
         self.settings = [Setting(b, c) for b in batch_levels(max_batch) for c in sorted(clocks)]
-        self._full_power = {s: model.power(s.batch, s.clock) for s in self.settings}
+        self._worst_power = {s: model.worst_power(s.batch, s.clock) for s in self.settings}
         self._extra_w = 0.0
 
     def start(self) -> Setting:
         self._extra_w = 0.0
-        return min(self.settings, key=self._full_power.__getitem__)
+        return min(self.settings, key=self._worst_power.__getitem__)
 
     def latency(self, setting: Setting, demand: float, tokens: float) -> float:
         """Predicted seconds from arrival to last token, for a request of `tokens` tokens."""
@@ -195,10 +196,10 @@ class Lookup:
                 self._extra_w = min(0.3 * seen.cap_w, self._extra_w + 0.02 * seen.cap_w)
             else:
                 self._extra_w = max(0.0, self._extra_w - 0.002 * seen.cap_w)
-        headroom = max(self.margin * seen.cap_w, 2 * self.model.power_loo_rmse_w) + self._extra_w
-        safe = [s for s in self.settings if self._full_power[s] <= seen.cap_w - headroom]
+        headroom = max(self.margin * seen.cap_w, 2 * self.model.power_error_w) + self._extra_w
+        safe = [s for s in self.settings if self._worst_power[s] <= seen.cap_w - headroom]
         if not safe:
-            return min(self.settings, key=self._full_power.__getitem__)
+            return min(self.settings, key=self._worst_power.__getitem__)
 
         # Arrivals plus the queue, to be cleared within one latency target.
         demand = seen.output_mean * (seen.arrivals_per_s + seen.queued / self.target)
