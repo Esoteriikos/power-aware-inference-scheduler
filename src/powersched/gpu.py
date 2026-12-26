@@ -102,6 +102,11 @@ class NvmlGpu:
 
     # -- readings ----------------------------------------------------------
     @property
+    def initial_limit_w(self) -> float:
+        """The power limit found at start, which `restore` puts back."""
+        return self._initial_limit_mw / 1000.0
+
+    @property
     def power_source(self) -> str:
         return "NVML_FI_DEV_POWER_INSTANT" if self._instant else "nvmlDeviceGetPowerUsage"
 
