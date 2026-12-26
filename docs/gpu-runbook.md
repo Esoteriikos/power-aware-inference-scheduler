@@ -58,7 +58,7 @@ The model is good enough if at least 95% of the held-out settings are within the
 sudo .venv/bin/powersched compare --caps 50%,65%,80% --repeats 3
 ```
 
-Joules per token, p95 latency and time over the cap for all four policies. Writes `results/runs/` and `results/runs/summary.csv`. Fills all 12 rows of the README's results table, one per cap and policy. Take the median of the three seeds. The command also lists every case where a controller is worse than a baseline, which belongs in `docs/writeup.md`.
+Joules per token, p95 latency and time over the cap for all four policies. Writes `results/runs/` and `results/runs/summary.csv`. Fills all 12 rows of the README's results table, one per cap and policy. Each README row is the run with seed 1, which is what the row's own command produces. All three seeds go in the write-up, to show the spread. The command also lists every case where a controller is worse than a baseline, which belongs in `docs/writeup.md`.
 
 ## 5. Load steps, with each part switched off in turn (70 minutes)
 
