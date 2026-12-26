@@ -1,8 +1,8 @@
 {
   "source": {
-    "repository": "https://github.com/ml-energy/leaderboard",
-    "commit": "2bdd0070186956688e1f842dc28077980fe64013",
-    "licence": "Apache-2.0"
+    "dataset": "ML.ENERGY Benchmark v3 (ml-energy/benchmark-v3, Apache-2.0)",
+    "read_from": "https://github.com/ml-energy/leaderboard",
+    "commit": "2bdd0070186956688e1f842dc28077980fe64013"
   },
   "command": "uv run python scripts/check_published_curves.py",
   "gpus": {

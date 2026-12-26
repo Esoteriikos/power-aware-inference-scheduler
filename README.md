@@ -22,10 +22,10 @@ sudo .venv/bin/powersched compare --caps 50%,65%,80%
 ```
 
 - **`info`** prints the GPU's power reading, its limits and the clock levels that will be used.
-- **`calibrate`** measures power and token rate at each batch size and clock, then fits the power model. It writes `results/calibration.json` and prints the fit's held-out error.
+- **`calibrate`** measures power and token rate at each batch size and clock, which gives the power model. It writes `results/calibration.json` and prints the model's error at batch sizes left out.
 - **`compare`** serves the same requests with every policy at every cap. It writes one JSON file per run to `results/runs/`, and prints the table below with every difference to the baselines.
 
-Changing clocks and power limits needs root, hence `sudo`. As a normal user, `--no-clock-control --policies static,pid,lookup` controls the batch size alone. The original power limit and clock are put back when the program exits.
+Setting power limits and clocks needs admin rights, hence `sudo`. As a normal user, `--no-clock-control --policies static,pid,lookup` controls the batch size alone. The original power limit and clock are put back when the program exits, also after Ctrl-C, SIGTERM or a crash. `sudo .venv/bin/powersched reset` does it by hand.
 
 A cap is in watts, or a share of the GPU's default limit. The key and value cache for 128 requests of this size takes about 14 GB on top of the model's 16 GB. To fit a smaller GPU, lower `--max-num-seqs` and `--max-batch` together.
 
@@ -36,9 +36,39 @@ A cap is in watts, or a share of the GPU's default limit. The key and value cach
 | `static` | Largest batch, default clock | Nothing |
 | `power-limit` | Largest batch, clock throttled by the driver, with its power limit set to the cap | Power, inside the driver |
 | `pid` | Moves along a ladder from smallest batch and lowest clock to largest and highest | Measured power |
-| `lookup` | Cheapest setting that the fitted model says fits the cap and the latency target | Demand, queue and measured power |
+| `lookup` | Cheapest setting that the power model says fits the cap and the latency target | Demand, queue and measured power |
+
+Variants with one part of a controller switched off, such as `lookup-no-feedback`, are listed by `powersched compare --help`. The cap and the request rate can change during a run: `--cap 80%/50%@40/80%@80` lowers the cap after 40 seconds and raises it after 80, and the report gives the time until power is under the new cap.
 
 ## Results
+
+### Power model on published H100 measurements
+
+The ML.ENERGY Benchmark v3 measured vLLM on an H100 at a range of batch limits, across 15 pairs of model and task. Leaving out one batch size at a time and predicting its power from the others gives an rms error of **1.7%** over 84 held-out points:
+
+| Model | rms error | Median error | Worst underestimate |
+|---|---|---|---|
+| **Interpolated grid (used here)** | **1.7%** | **1.0%** | **4.1%** |
+| a + b log(1+n) + c n + d tokens/s | 2.0% | 1.3% | 5.6% |
+| a + b log(1+n) + c n | 2.5% | 1.7% | 6.8% |
+| a + b log(1+n) | 2.9% | 2.0% | 8.1% |
+
+98.8% of the held-out points stay within the prediction plus the headroom that `lookup` keeps. Command: `uv run python scripts/check_published_curves.py`. The results for both GPUs in the data, H100 and B200, are in [results/published-curves.json](results/published-curves.json) and discussed in the [write-up](docs/writeup.md).
+
+### Cost of the scheduler
+
+Measured on a GitHub Actions runner (4 cores of an AMD EPYC 9V45, Python 3.12, commit `833833d`), against a local process that streams in vLLM's format:
+
+| Measurement | Result |
+|---|---|
+| One `lookup` decision over 48 settings, made twice a second | 0.02 ms median, 0.8 ms at the 99th percentile |
+| One `pid` decision | under 0.001 ms median |
+| Reading 128 streams at 25 tokens per second each | 8 to 9% of one core |
+| Most tokens read per second, over 128 streams | 98,000 to 123,000 in three runs |
+
+Command: `uv run python scripts/measure_overhead.py`. Raw numbers: [results/overhead.json](results/overhead.json).
+
+### Policies under a cap
 
 `Qwen/Qwen3-8B` on vLLM 0.36.0, 4 requests per second for 120 seconds, 512 prompt and 256 output tokens on average, p95 target 10 seconds. Each row comes from one file in `results/runs/`, written by its command after `sudo .venv/bin/powersched run`. `lookup` reads the calibration.
 
@@ -64,7 +94,7 @@ How to read it:
 - **Latency** runs from the moment a request was due to its last token, so it includes the queue.
 - **A run ends** when the last request finishes. The time to drain the queue counts, so a policy cannot look cheap by falling behind.
 
-`sudo .venv/bin/powersched table results/runs` rebuilds the table and writes `summary.csv`.
+`.venv/bin/powersched table results/runs` rebuilds the table and writes `summary.csv`. The [GPU runbook](docs/gpu-runbook.md) lists every measurement in order, with hardware and run times.
 
 ## Design
 
@@ -72,15 +102,17 @@ How to read it:
 
 **Limit requests in flight, not the engine.** vLLM batches whatever is in flight, so this sets the running batch without a patch. Changing vLLM's scheduler from inside was rejected, because it ties the project to one release.
 
-**Check the cap against a full batch.** The queue can fill the batch before the next decision. `lookup` therefore accepts a setting only if its power at the full batch limit fits. Among those it takes the lowest power at the batch that the arrivals actually produce. This keeps bursts under the cap.
+**Check the cap at every batch size.** The queue can fill the batch before the next decision, and on some GPUs a smaller batch draws more power than a full one. `lookup` therefore accepts a setting only if it fits the cap at every batch up to its limit. Among those it takes the lowest power at the batch that the arrivals actually produce. This keeps bursts under the cap.
 
-**Let the model's error set the headroom.** Every calibration point is predicted by a fit that did not see it. Twice that error is kept free under the cap. While measured power is still too high, the headroom widens. A fixed percentage was rejected, because it is too much for a good fit and too little for a poor one.
+**Let the model's error set the headroom.** Every batch size in the calibration is predicted from the others. Twice that error is kept free under the cap. While measured power is still too high, the headroom widens. A fixed percentage was rejected, because it is too much for a good model and too little for a poor one.
 
-**Fit the shape of the clock curve.** Power rises faster than the clock once voltage rises with it, and that point differs between GPUs. The exponent is chosen from the data.
+**Interpolate, do not fit a formula.** Power is read off the measured grid, over the logarithm of the batch size. On published measurements this beat every formula tried.
 
 **Step down first, then regulate.** The settings are coarse, so a pure PID controller can circle around the cap and spend much of its time just above it. Here, a reading over the cap moves down one step at once and blocks the step above for ten seconds.
 
 **Read instantaneous power.** NVML's usual power call is a one-second average on recent GPUs, which hides short excursions. The instantaneous field is used where the GPU has it.
+
+**Stay safe without readings.** If power readings stop or freeze, the controller holds the setting that draws the least until they return. A second process puts the GPU's settings back if the scheduler is killed.
 
 The full account, with the choices that were rejected and the trade-offs, is in [docs/writeup.md](docs/writeup.md).
 
@@ -93,3 +125,7 @@ uv run pytest
 ```
 
 `uv run pytest -m gpu` runs the tests that need a GPU. Set `VLLM_URL` to include the one that serves through vLLM.
+
+## Licence
+
+The code is under the licence in [LICENSE](LICENSE). The published measurements come from the [ML.ENERGY Benchmark v3](https://huggingface.co/datasets/ml-energy/benchmark-v3) dataset (Apache-2.0). They are downloaded by the script, not stored here.

@@ -1,10 +1,12 @@
 """Test the power model on published GPU measurements.
 
 The ML.ENERGY Benchmark v3 measured vLLM on H100 and B200 GPUs at a range of batch
-limits, at the default clock (https://github.com/ml-energy/leaderboard, dataset
-licensed Apache-2.0). Each single-GPU curve is a calibration at one clock. Every
-interior batch size is left out in turn and predicted from the others, by this
-project's model and by the formulas it was chosen over.
+limits, at the default clock. The dataset, ml-energy/benchmark-v3, is Apache-2.0. The
+summary read here is the one in https://github.com/ml-energy/leaderboard.
+
+Each single-GPU curve is a calibration at one clock. Every interior batch size is left
+out in turn and predicted from the others, by this project's model and by the formulas
+it was chosen over.
 
     uv run python scripts/check_published_curves.py
 """
@@ -156,7 +158,11 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=Path("results/published-curves.json"))
     args = parser.parse_args()
     report = analyse(load_curves(download(args.cache)))
-    source = {"repository": REPO, "commit": COMMIT, "licence": "Apache-2.0"}
+    source = {
+        "dataset": "ML.ENERGY Benchmark v3 (ml-energy/benchmark-v3, Apache-2.0)",
+        "read_from": REPO,
+        "commit": COMMIT,
+    }
     command = "uv run python scripts/check_published_curves.py"
     args.out.write_text(
         json.dumps({"source": source, "command": command, "gpus": report}, indent=2) + "\n",
