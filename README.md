@@ -23,9 +23,9 @@ sudo .venv/bin/powersched compare --caps 50%,65%,80%
 
 - **`info`** prints the GPU's power reading, its limits and the clock levels that will be used.
 - **`calibrate`** measures power and token rate at each batch size and clock, which gives the power model. It writes `results/calibration.json` and prints the model's error at batch sizes left out.
-- **`compare`** serves the same requests with every policy at every cap. It writes one JSON file per run to `results/runs/`, and prints the table below with every difference to the baselines.
+- **`compare`** serves the same requests with every policy at every cap. It writes one JSON file per run to `results/runs/`, and prints a table with every difference to the baselines.
 
-Setting power limits and clocks needs admin rights, hence `sudo`. As a normal user, `--no-clock-control --policies static,pid,lookup` controls the batch size alone. The original power limit and clock are put back when the program exits, also after Ctrl-C, SIGTERM or a crash. `sudo .venv/bin/powersched reset` does it by hand.
+Setting power limits and clocks needs admin rights, hence `sudo`. As a normal user, `--no-clock-control --policies static,pid,lookup` controls the batch size alone. When the program exits, also after Ctrl-C, SIGTERM or a crash, the original power limit is put back and the clock is unlocked. `sudo .venv/bin/powersched reset` unlocks the clock and sets the board's default limit by hand.
 
 A cap is in watts, or a share of the GPU's default limit. The key and value cache for 128 requests of this size takes about 14 GB on top of the model's 16 GB. To fit a smaller GPU, lower `--max-num-seqs` and `--max-batch` together.
 
@@ -44,7 +44,7 @@ Variants with one part of a controller switched off, such as `lookup-no-feedback
 
 ### Power model on published H100 measurements
 
-The ML.ENERGY Benchmark v3 measured vLLM on an H100 at a range of batch limits, across 15 pairs of model and task. Leaving out one batch size at a time and predicting its power from the others gives an rms error of **1.7%** over 84 held-out points:
+The ML.ENERGY Benchmark v3 measured vLLM on an H100 at its default clock and a range of batch limits, across 15 pairs of model and task. Leaving out one batch size at a time and predicting its power from the others gives an rms error of **1.7%** over 84 held-out points:
 
 | Model | rms error | Median error | Worst underestimate |
 |---|---|---|---|
@@ -68,41 +68,13 @@ Measured on a GitHub Actions runner (4 cores of an AMD EPYC 9V45, Python 3.12, c
 
 Command: `uv run python scripts/measure_overhead.py`. Raw numbers: [results/overhead.json](results/overhead.json).
 
-### Policies under a cap
-
-`Qwen/Qwen3-8B` on vLLM 0.36.0, 4 requests per second for 120 seconds, 512 prompt and 256 output tokens on average, p95 target 10 seconds. Each row comes from one file in `results/runs/`, written by its command after `sudo .venv/bin/powersched run`. `lookup` reads the calibration.
-
-| Cap | Policy | J/token | p95 latency (s) | Time over cap (%) | Tokens/s | GPU | Commit | Command |
-|---|---|---|---|---|---|---|---|---|
-| 50% | static (baseline) | | | | | | | `--policy static --cap 50%` |
-| 50% | power-limit (baseline) | | | | | | | `--policy power-limit --cap 50%` |
-| 50% | pid | | | | | | | `--policy pid --cap 50%` |
-| 50% | lookup | | | | | | | `--policy lookup --cap 50%` |
-| 65% | static (baseline) | | | | | | | `--policy static --cap 65%` |
-| 65% | power-limit (baseline) | | | | | | | `--policy power-limit --cap 65%` |
-| 65% | pid | | | | | | | `--policy pid --cap 65%` |
-| 65% | lookup | | | | | | | `--policy lookup --cap 65%` |
-| 80% | static (baseline) | | | | | | | `--policy static --cap 80%` |
-| 80% | power-limit (baseline) | | | | | | | `--policy power-limit --cap 80%` |
-| 80% | pid | | | | | | | `--policy pid --cap 80%` |
-| 80% | lookup | | | | | | | `--policy lookup --cap 80%` |
-
-How to read it:
-
-- **Joules** come from the GPU's energy counter where it has one, and otherwise from the power samples. They cover the board, not the host.
-- **Tokens** are output tokens as counted by the server.
-- **Latency** runs from the moment a request was due to its last token, so it includes the queue.
-- **A run ends** when the last request finishes. The time to drain the queue counts, so a policy cannot look cheap by falling behind.
-
-`.venv/bin/powersched table results/runs` rebuilds the table and writes `summary.csv`. The [GPU runbook](docs/gpu-runbook.md) lists every measurement in order, with hardware and run times.
-
 ## Design
 
 **The hard problem** has two halves. The power model must be accurate enough to choose a setting before trying it. The controller must hold the cap although its two knobs act at different speeds: a lower clock cuts power within milliseconds, while a smaller batch limit only takes effect as running requests finish.
 
 **Limit requests in flight, not the engine.** vLLM batches whatever is in flight, so this sets the running batch without a patch. Changing vLLM's scheduler from inside was rejected, because it ties the project to one release.
 
-**Check the cap at every batch size.** The queue can fill the batch before the next decision, and on some GPUs a smaller batch draws more power than a full one. `lookup` therefore accepts a setting only if it fits the cap at every batch up to its limit. Among those it takes the lowest power at the batch that the arrivals actually produce. This keeps bursts under the cap.
+**Check the cap at every batch size.** The queue can fill the batch before the next decision, and on some GPUs a smaller batch draws more power than a full one. `lookup` therefore accepts a setting only if it fits the cap at every batch up to its limit. Among those it takes the lowest power at the batch that the arrivals actually produce. A burst then meets a setting that already fits.
 
 **Let the model's error set the headroom.** Every batch size in the calibration is predicted from the others. Twice that error is kept free under the cap. While measured power is still too high, the headroom widens. A fixed percentage was rejected, because it is too much for a good model and too little for a poor one.
 
@@ -114,7 +86,7 @@ How to read it:
 
 **Stay safe without readings.** If power readings stop or freeze, the controller holds the setting that draws the least until they return. A second process puts the GPU's settings back if the scheduler is killed.
 
-The full account, with the choices that were rejected and the trade-offs, is in [docs/writeup.md](docs/writeup.md).
+The full account, with the choices that were rejected, is in [docs/writeup.md](docs/writeup.md). The commands for a full set of GPU runs are in [docs/gpu-runbook.md](docs/gpu-runbook.md).
 
 ## Development
 
