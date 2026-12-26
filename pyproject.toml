@@ -1,0 +1,46 @@
+[project]
+name = "power-aware-inference-scheduler"
+version = "0.1.0"
+description = "Batch and clock scheduling for LLM inference under a power cap: fewest joules per token within a latency target"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { file = "LICENSE" }
+authors = [{ name = "Esoteriikos" }]
+dependencies = [
+    "numpy>=2.0",
+]
+
+[project.optional-dependencies]
+cpu = [
+    "onnxruntime>=1.20",
+    "tokenizers>=0.20",
+    "huggingface-hub>=0.26",
+]
+
+[project.scripts]
+powersched = "powersched.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.8",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/powersched"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "N", "W"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
