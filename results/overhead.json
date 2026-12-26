@@ -1,0 +1,93 @@
+{
+  "command": "uv run python scripts/measure_overhead.py",
+  "machine": {
+    "system": "Linux",
+    "processor": "AMD EPYC 9V45 96-Core Processor",
+    "cores": 4,
+    "python": "3.12.16",
+    "github_actions": true,
+    "commit": "833833dce0deaf22ec6468d86fd642c72045ad89"
+  },
+  "settings": 48,
+  "decision": {
+    "static": {
+      "median_ms": 0.0001,
+      "p99_ms": 0.0001
+    },
+    "power-limit": {
+      "median_ms": 0.0001,
+      "p99_ms": 0.0001
+    },
+    "pid": {
+      "median_ms": 0.0005,
+      "p99_ms": 0.0007
+    },
+    "lookup": {
+      "median_ms": 0.0239,
+      "p99_ms": 0.77
+    },
+    "pid-no-step-down": {
+      "median_ms": 0.0005,
+      "p99_ms": 0.0009
+    },
+    "lookup-running-batch-only": {
+      "median_ms": 3.9451,
+      "p99_ms": 24.2532
+    },
+    "lookup-fixed-headroom": {
+      "median_ms": 0.0241,
+      "p99_ms": 0.7792
+    },
+    "lookup-no-feedback": {
+      "median_ms": 0.2237,
+      "p99_ms": 9.2512
+    },
+    "lookup-with-driver-limit": {
+      "median_ms": 0.0253,
+      "p99_ms": 0.807
+    }
+  },
+  "streams": 128,
+  "client": {
+    "as_fast_as_possible": [
+      {
+        "tokens": 32000,
+        "tokens_per_s": 97844,
+        "share_of_one_core": 0.908,
+        "cpu_us_per_token": 9.3
+      },
+      {
+        "tokens": 32000,
+        "tokens_per_s": 112608,
+        "share_of_one_core": 0.991,
+        "cpu_us_per_token": 8.8
+      },
+      {
+        "tokens": 32000,
+        "tokens_per_s": 123334,
+        "share_of_one_core": 0.99,
+        "cpu_us_per_token": 8.0
+      }
+    ],
+    "one_token_every_40_ms": [
+      {
+        "tokens": 32000,
+        "tokens_per_s": 3180,
+        "share_of_one_core": 0.086,
+        "cpu_us_per_token": 27.0
+      },
+      {
+        "tokens": 32000,
+        "tokens_per_s": 3192,
+        "share_of_one_core": 0.082,
+        "cpu_us_per_token": 25.7
+      },
+      {
+        "tokens": 32000,
+        "tokens_per_s": 3192,
+        "share_of_one_core": 0.083,
+        "cpu_us_per_token": 26.0
+      }
+    ]
+  }
+}
