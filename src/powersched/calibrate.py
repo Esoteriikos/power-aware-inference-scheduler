@@ -13,6 +13,9 @@ from .powermodel import Point
 from .sampler import PowerSampler
 from .workload import RequestSource, Workload
 
+# A steady setting is not described by its samples if this much of it is missing.
+MAX_GAP_S = 1.0
+
 
 async def measure(
     engine: Engine,
@@ -64,7 +67,11 @@ async def measure(
         for task in (timer, *clients):
             task.cancel()
         await asyncio.gather(timer, *clients, return_exceptions=True)
-    sampler.raise_if_failed()
+    gap = sampler.longest_gap(t0, t1)
+    if gap > MAX_GAP_S:
+        raise RuntimeError(
+            f"power readings stopped for {gap:.1f} s at batch {batch}, {clock} MHz"
+        ) from sampler.last_error
     watts = [w for _, w in sampler.window(t0, t1)]
     if not watts or not count:
         raise RuntimeError(f"nothing measured at batch {batch}, {clock} MHz; use more --seconds")

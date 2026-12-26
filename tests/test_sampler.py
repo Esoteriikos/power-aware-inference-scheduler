@@ -46,14 +46,32 @@ def test_thread_samples_near_the_requested_rate():
         t0 = time.monotonic()
         time.sleep(0.5)
         t1 = time.monotonic()
-    s.raise_if_failed()
+    assert s.last_error is None
     # An upper bound only: a busy machine can always run slower.
     assert 1 <= len(s.window(t0, t1)) <= 50 * (t1 - t0) + 2
 
 
-def test_a_failed_read_is_raised_not_hidden():
-    s = PowerSampler(Meter([1.0]), hz=1000)
-    s.start()
-    s._thread.join(timeout=10)
-    with pytest.raises(RuntimeError, match="power sampling stopped"):
-        s.raise_if_failed()
+def test_sampling_goes_on_after_a_failed_read():
+    class Flaky:
+        reads = 0
+
+        def read_power(self):
+            self.reads += 1
+            if self.reads == 2:
+                raise OSError("driver busy")
+            return 100.0
+
+    meter = Flaky()
+    with PowerSampler(meter, hz=200) as s:
+        deadline = time.monotonic() + 10
+        while meter.reads < 5 and time.monotonic() < deadline:
+            time.sleep(0.01)
+    assert isinstance(s.last_error, OSError)
+    assert len(s.window(0, float("inf"))) >= 2
+
+
+def test_age_and_unchanged_time():
+    s = sampled([100, 100, 200, 200, 200], period=1.0)
+    assert s.age(6.0) == pytest.approx(2.0)
+    assert s.unchanged_for(6.0) == pytest.approx(4.0)
+    assert s.longest_gap(0.0, 7.0) == pytest.approx(3.0)

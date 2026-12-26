@@ -1,13 +1,14 @@
 """The whole loop on the double: arrivals, admission, control, metrics."""
 
 import asyncio
+import contextlib
 
 import pytest
 from double import CLOCKS, Double, grid, interval, power, run_virtual
 
 from powersched.calibrate import sweep
 from powersched.metrics import summarize
-from powersched.policies import Lookup, Pid, Setting, Static
+from powersched.policies import Lookup, Pid, Setting, Static, make_policy
 from powersched.powermodel import PowerModel
 from powersched.sampler import PowerSampler
 from powersched.serve import Scheduler, ServeConfig
@@ -20,7 +21,8 @@ LOAD = Workload(rate=6, duration_s=60, prompt_tokens=8, output_tokens=128)
 
 async def sampling(sampler):
     while True:
-        sampler.sample_once()
+        with contextlib.suppress(OSError):
+            sampler.sample_once()
         await asyncio.sleep(sampler.period)
 
 
@@ -200,3 +202,88 @@ def test_a_burst_does_not_break_the_cap_under_lookup():
     assert lookup.responses[0].over_cap_j == 0
     assert static.responses[0].over_cap_j > 0
     assert static.responses[0].settle_s is None
+
+
+# -- power readings that stop or freeze ------------------------------------------
+
+
+def raises() -> float:
+    raise OSError("driver busy")
+
+
+def run_with(disturb, policy, gpu, cap=260):
+    async def go():
+        sampler = PowerSampler(gpu, clock=asyncio.get_running_loop().time)
+        tasks = [asyncio.create_task(sampling(sampler)), asyncio.create_task(disturb())]
+        config = ServeConfig(Steps.of(cap), expected_output=128)
+        try:
+            result = await Scheduler(gpu, gpu, sampler, policy, config).run(generate(LOAD))
+        finally:
+            for t in tasks:
+                t.cancel()
+        return result, summarize(result, sampler, 8.0, LOAD.rate)
+
+    return run_virtual(go())
+
+
+@pytest.mark.parametrize(
+    ("fault", "notice"), [(raises, 1.0), (lambda: 150.0, 5.0)], ids=["no reading", "frozen"]
+)
+@pytest.mark.parametrize("name", ["pid", "lookup"])
+def test_unusable_readings_lead_to_the_safest_setting_and_back(name, fault, notice):
+    gpu = Double()
+
+    async def break_for_a_while():
+        await asyncio.sleep(20)
+        gpu.fault = fault
+        await asyncio.sleep(15)
+        gpu.fault = None
+
+    policy = make_policy(name, 64, CLOCKS, MODEL, 8.0, 0.03)
+    result, s = run_with(break_for_a_while, policy, gpu)
+    coolest = policy.start()
+    during = [d for d in result.decisions if 20 + notice + 1 <= d.t < 35]
+    assert during
+    assert all(d.blind for d in during)
+    assert {Setting(d.batch, d.clock) for d in during} == {coolest}
+    after = [d for d in result.decisions if d.t > 36]
+    assert not any(d.blind for d in after)
+    assert any(d.batch > coolest.batch for d in after)
+    assert s.blind_s == pytest.approx(15 - notice, abs=1.1)
+
+
+def test_a_run_ends_when_readings_do_not_come_back():
+    gpu = Double()
+
+    async def break_for_good():
+        await asyncio.sleep(10)
+        gpu.fault = raises
+
+    with pytest.raises(RuntimeError, match="stopped: no power reading"):
+        run_with(break_for_good, Pid(64, CLOCKS), gpu)
+    assert gpu.running == 0
+
+
+def test_an_idle_gpu_with_a_constant_reading_is_not_a_fault():
+    gpu = Double()
+    gpu.fault = lambda: 60.0
+    # Long idle, then a request shorter than the time that counts as frozen.
+    result, _, _ = serve(Pid(64, CLOCKS), 260, [Request(0, 20.0, [1], 128)], gpu)
+    assert any(d.running for d in result.decisions)
+    assert not any(d.blind for d in result.decisions)
+
+
+def test_calibration_refuses_a_setting_with_missing_power():
+    gpu = Double()
+
+    async def go():
+        sampler = PowerSampler(gpu, clock=asyncio.get_running_loop().time)
+        task = asyncio.create_task(sampling(sampler))
+        asyncio.get_running_loop().call_later(5, setattr, gpu, "fault", raises)
+        try:
+            await sweep(gpu, gpu, sampler, LOAD, [(4, 1410)])
+        finally:
+            task.cancel()
+
+    with pytest.raises(RuntimeError, match="power readings stopped for"):
+        run_virtual(go())
