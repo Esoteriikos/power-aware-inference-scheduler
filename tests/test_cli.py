@@ -5,6 +5,7 @@ from double import CLOCKS, Double, grid
 
 from powersched import cli
 from powersched.cli import check_calibration, main, parse_cap
+from powersched.policies import MAIN
 from powersched.powermodel import Calibration, PowerModel
 from powersched.report import losses, table
 from powersched.workload import Workload
@@ -66,7 +67,7 @@ def test_caps_are_watts_or_a_share_of_the_default_limit():
 def test_compare_writes_every_run_and_restores_the_gpu(machine, tmp_path, capsys):
     assert main(["compare", "--caps", "60%", *SHORT]) == 0
     names = {p.name for p in (tmp_path / "results/runs").glob("*.json")}
-    assert names == {f"{p}-240w-seed1.json" for p in cli.POLICIES}
+    assert names == {f"{p}-240w-seed1.json" for p in MAIN}
     assert (tmp_path / "results/runs/summary.csv").read_text().count("\n") == 5
     assert (machine.clock, machine.limit) == (CLOCKS[-1], None)
     run = json.loads((tmp_path / "results/runs/lookup-240w-seed1.json").read_text())
@@ -87,6 +88,23 @@ def test_calibrate_writes_a_fit(machine, tmp_path, capsys):
     assert main(["calibrate", *args]) == 0
     assert Calibration.load(tmp_path / "new.json").model.batches == (1, 2, 4)
     assert "left out: power" in capsys.readouterr().out
+
+
+def test_validate_separates_held_out_settings_from_repeats(machine, tmp_path, capsys):
+    machine.clock_levels = CLOCKS[-1:]
+    points = [p for p in grid(batches=(1, 2, 4)) if p.clock == CLOCKS[-1]]
+    calibration = Calibration.load(tmp_path / "results/calibration.json")
+    Calibration(points, PowerModel.fit(points), calibration.meta).save(tmp_path / "small.json")
+    args = ["--seconds", "0.5", "--settle", "0.1", "--calibration", "small.json"]
+    assert main(["validate", *SHORT[:-4], *args]) == 0
+    report = json.loads((tmp_path / "results/validation.json").read_text())
+    assert {(c["batch"], c["held_out"]) for c in report["checks"]} == {
+        (3, True),
+        (1, False),
+        (4, False),
+    }
+    assert report["summary"]["held_out"]["settings"] == 1
+    assert "held out" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(

@@ -84,7 +84,6 @@ class Pid:
     below that rung for `hold_s`.
     """
 
-    name = "pid"
     driver_limit = False
 
     def __init__(
@@ -96,7 +95,10 @@ class Pid:
         kd: float = 0.0,
         margin: float = 0.03,
         hold_s: float = 10.0,
+        step_down: bool = True,
+        name: str = "pid",
     ) -> None:
+        self.name, self.step_down = name, step_down
         self.kp, self.ki, self.kd, self.margin, self.hold_s = kp, ki, kd, margin, hold_s
         ordered = sorted(clocks)
         self.ladder = [Setting(b, ordered[0]) for b in batch_levels(max_batch)]
@@ -127,7 +129,7 @@ class Pid:
         self._hold_left -= seen.interval_s
         if self._hold_left <= 0:
             self._ceiling = top
-        if seen.power_w > seen.cap_w:
+        if self.step_down and seen.power_w > seen.cap_w:
             self._ceiling = max(0, self._index - 1)
             self._hold_left = self.hold_s
         self._position = min(self._ceiling / top, max(0.0, self._position + step)) if top else 0.0
@@ -152,9 +154,6 @@ class Lookup:
     widens while measured power is over the cap less `margin`, and relaxes slowly.
     """
 
-    name = "lookup"
-    driver_limit = False
-
     def __init__(
         self,
         max_batch: int,
@@ -163,7 +162,15 @@ class Lookup:
         p95_target_s: float,
         margin: float = 0.03,
         max_load: float = 0.9,
+        worst_case: bool = True,
+        model_headroom: bool = True,
+        feedback: bool = True,
+        driver_limit: bool = False,
+        name: str = "lookup",
     ) -> None:
+        self.name, self.driver_limit = name, driver_limit
+        self.worst_case, self.feedback = worst_case, feedback
+        self._headroom_w = 2 * model.power_error_w if model_headroom else 0.0
         if max_batch > model.batch_max:
             raise ValueError(
                 f"batch limit {max_batch} is above the calibrated {model.batch_max}; "
@@ -191,18 +198,23 @@ class Lookup:
         return service + wait
 
     def decide(self, seen: Observation) -> Setting:
-        if seen.power_w is not None:
+        if self.feedback and seen.power_w is not None:
             if seen.power_w > seen.cap_w * (1.0 - self.margin):
                 self._extra_w = min(0.3 * seen.cap_w, self._extra_w + 0.02 * seen.cap_w)
             else:
                 self._extra_w = max(0.0, self._extra_w - 0.002 * seen.cap_w)
-        headroom = max(self.margin * seen.cap_w, 2 * self.model.power_error_w) + self._extra_w
-        safe = [s for s in self.settings if self._worst_power[s] <= seen.cap_w - headroom]
-        if not safe:
-            return min(self.settings, key=self._worst_power.__getitem__)
-
         # Arrivals plus the queue, to be cleared within one latency target.
         demand = seen.output_mean * (seen.arrivals_per_s + seen.queued / self.target)
+
+        def draw(s: Setting) -> float:
+            if self.worst_case:
+                return self._worst_power[s]
+            return self.model.power(self.model.running_batch(demand, s.batch, s.clock), s.clock)
+
+        headroom = max(self.margin * seen.cap_w, self._headroom_w) + self._extra_w
+        safe = [s for s in self.settings if draw(s) <= seen.cap_w - headroom]
+        if not safe:
+            return min(self.settings, key=self._worst_power.__getitem__)
 
         def speed(s: Setting) -> float:
             return self.model.tokens_per_s(s.batch, s.clock)
@@ -222,3 +234,44 @@ class Lookup:
             return round(self.model.power(running, s.clock), 1), -s.batch
 
         return min(good, key=cost)
+
+
+BASELINES = ("static", "power-limit")
+MAIN = (*BASELINES, "pid", "lookup")
+# One part switched off, or one added, to measure what it contributes.
+VARIANTS = {
+    "pid-no-step-down": {"step_down": False},
+    "lookup-running-batch-only": {"worst_case": False},
+    "lookup-fixed-headroom": {"model_headroom": False},
+    "lookup-no-feedback": {"feedback": False},
+    "lookup-with-driver-limit": {"driver_limit": True},
+}
+NAMES = (*MAIN, *VARIANTS)
+
+
+def needs_model(name: str) -> bool:
+    return name.startswith("lookup")
+
+
+def needs_power_limit(name: str) -> bool:
+    return name in ("power-limit", "lookup-with-driver-limit")
+
+
+def make_policy(
+    name: str,
+    max_batch: int,
+    clocks: list[int],
+    model: PowerModel | None,
+    p95_target_s: float,
+    margin: float,
+) -> Policy:
+    options = VARIANTS.get(name, {})
+    if name in BASELINES:
+        return Static(max_batch, clocks, driver_limit=name == "power-limit")
+    if name.startswith("pid"):
+        return Pid(max_batch, clocks, margin=margin, name=name, **options)
+    if not needs_model(name) or name not in NAMES:
+        raise ValueError(f"unknown policy {name!r}; choose from {', '.join(NAMES)}")
+    if model is None:
+        raise ValueError(f"{name} needs a calibration")
+    return Lookup(max_batch, clocks, model, p95_target_s, margin=margin, name=name, **options)

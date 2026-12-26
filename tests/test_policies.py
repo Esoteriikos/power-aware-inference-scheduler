@@ -3,7 +3,16 @@ import dataclasses
 import pytest
 from double import CLOCKS, grid, power
 
-from powersched.policies import Lookup, Observation, Pid, Setting, Static, batch_levels
+from powersched.policies import (
+    NAMES,
+    Lookup,
+    Observation,
+    Pid,
+    Setting,
+    Static,
+    batch_levels,
+    make_policy,
+)
 from powersched.powermodel import PowerModel
 
 MODEL = PowerModel.fit(grid())
@@ -159,3 +168,69 @@ def test_lookup_refuses_to_extrapolate():
         Lookup(128, CLOCKS, MODEL, 8.0)
     with pytest.raises(ValueError, match="outside the calibrated"):
         Lookup(64, [210], MODEL, 8.0)
+
+
+# -- each part on its own: the same situation with the part on and off ---------
+
+
+def variant(name: str, model=MODEL, target=8.0):
+    return make_policy(name, 64, CLOCKS, model, target, margin=0.03)
+
+
+def share_over(watts: list[float], cap: float) -> float:
+    return sum(w > cap for w in watts) / len(watts)
+
+
+def test_every_name_makes_a_policy_with_that_name():
+    assert [variant(n).name for n in NAMES] == list(NAMES)
+    with pytest.raises(ValueError, match="unknown policy"):
+        variant("lookup-magic")
+    with pytest.raises(ValueError, match="needs a calibration"):
+        variant("lookup", model=None)
+
+
+@pytest.mark.parametrize("cap", [180, 300])
+def test_step_down_keeps_pid_from_hovering_above_the_cap(cap):
+    with_part = settle(variant("pid"), cap, 200)[-100:]
+    without = settle(variant("pid-no-step-down"), cap, 200)[-100:]
+    assert share_over(with_part, cap) <= 0.1
+    assert share_over(without, cap) >= 0.5
+
+
+def test_checking_every_batch_protects_against_a_burst():
+    """A tight target asks for a high clock at light load. Then the batch fills."""
+    light = seen(cap_w=260, arrivals_per_s=1)
+    with_part = variant("lookup", target=3.5).decide(light)
+    without = variant("lookup-running-batch-only", target=3.5).decide(light)
+    assert power(with_part.batch, with_part.clock) <= 260
+    assert power(without.batch, without.clock) > 260
+
+
+def test_model_error_sets_the_headroom():
+    """Measurements that scatter by 20 W: the fixed 3% is too little."""
+    rough = dataclasses.replace(MODEL, power_error_w=20.0)
+    busy = seen(cap_w=320, queued=1000)
+    with_part = variant("lookup", rough).decide(busy)
+    without = variant("lookup-fixed-headroom", rough).decide(busy)
+    assert MODEL.power(with_part.batch, with_part.clock) <= 320 - 40
+    assert MODEL.power(without.batch, without.clock) > 320 - 40
+
+
+def test_feedback_corrects_a_model_that_reads_low():
+    def run(name):
+        p = variant(name)
+        s, trace = p.start(), []
+        for _ in range(100):
+            watts = 1.2 * power(s.batch, s.clock)
+            trace.append(watts)
+            s = p.decide(seen(power_w=watts, cap_w=250, queued=1000))
+        return share_over(trace[-50:], 250)
+
+    assert run("lookup") <= 0.1
+    assert run("lookup-no-feedback") == 1.0
+
+
+def test_driver_limit_variant_differs_only_in_asking_the_driver():
+    plain, backed = variant("lookup"), variant("lookup-with-driver-limit")
+    assert (plain.driver_limit, backed.driver_limit) == (False, True)
+    assert plain.decide(seen()) == backed.decide(seen())

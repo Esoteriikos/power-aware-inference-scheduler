@@ -129,7 +129,14 @@ def test_calibration_sweep_recovers_the_curve():
     async def go():
         sampler = PowerSampler(gpu, clock=asyncio.get_running_loop().time)
         task = asyncio.create_task(sampling(sampler))
-        points = await sweep(gpu, gpu, sampler, LOAD, [1, 8, 32], [705, 1125, 1410], seconds=5)
+        points = await sweep(
+            gpu,
+            gpu,
+            sampler,
+            LOAD,
+            [(b, c) for b in (1, 8, 32) for c in (705, 1125, 1410)],
+            seconds=5,
+        )
         task.cancel()
         return points
 
@@ -149,7 +156,7 @@ def test_calibration_reports_an_engine_failure():
 
     async def go():
         sampler = PowerSampler(gpu, clock=asyncio.get_running_loop().time)
-        await sweep(gpu, gpu, sampler, LOAD, [4], [1410])
+        await sweep(gpu, gpu, sampler, LOAD, [(4, 1410)])
 
     with pytest.raises(ConnectionError):
         run_virtual(go())
