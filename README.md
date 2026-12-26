@@ -23,11 +23,11 @@ sudo .venv/bin/powersched compare --caps 50%,65%,80%
 
 - **`info`** prints the GPU's power reading, its limits and the clock levels that will be used.
 - **`calibrate`** measures power and token rate at each batch size and clock, then fits the power model. It writes `results/calibration.json` and prints the fit's held-out error.
-- **`compare`** serves the same requests with every policy at every cap. It writes one JSON file per run to `results/runs/`, prints the table below, and lists each case where a controller did worse than a fixed setting.
+- **`compare`** serves the same requests with every policy at every cap. It writes one JSON file per run to `results/runs/`, and prints the table below with every difference to the baselines.
 
-Changing clocks and power limits needs root. Without it, `--no-clock-control` with `--policies static,pid,lookup` works on batch size alone. The power limit and clock are put back when the program exits.
+Changing clocks and power limits needs root, hence `sudo`. As a normal user, `--no-clock-control --policies static,pid,lookup` controls the batch size alone. The original power limit and clock are put back when the program exits.
 
-A cap is in watts, or a share of the GPU's default limit. The key and value cache for 128 requests of this size takes about 14 GB on top of the model's 16 GB. On a smaller GPU, lower `--max-num-seqs` and `--max-batch` together.
+A cap is in watts, or a share of the GPU's default limit. The key and value cache for 128 requests of this size takes about 14 GB on top of the model's 16 GB. To fit a smaller GPU, lower `--max-num-seqs` and `--max-batch` together.
 
 ## Policies
 
@@ -72,7 +72,7 @@ How to read it:
 
 **Limit requests in flight, not the engine.** vLLM batches whatever is in flight, so this sets the running batch without a patch. Changing vLLM's scheduler from inside was rejected, because it ties the project to one release.
 
-**Check the cap against a full batch.** The queue can fill the batch before the next decision. `lookup` therefore accepts a setting only if its power at the full batch limit fits. Among those it takes the lowest power at the batch that the arrivals actually produce. This keeps bursts under the cap, and gives up some speed when load is light.
+**Check the cap against a full batch.** The queue can fill the batch before the next decision. `lookup` therefore accepts a setting only if its power at the full batch limit fits. Among those it takes the lowest power at the batch that the arrivals actually produce. This keeps bursts under the cap.
 
 **Let the model's error set the headroom.** Every calibration point is predicted by a fit that did not see it. Twice that error is kept free under the cap. While measured power is still too high, the headroom widens. A fixed percentage was rejected, because it is too much for a good fit and too little for a poor one.
 
@@ -82,14 +82,7 @@ How to read it:
 
 **Read instantaneous power.** NVML's usual power call is a one-second average on recent GPUs, which hides short excursions. The instantaneous field is used where the GPU has it.
 
-## Limits
-
-- **One GPU and one server.** Models split across GPUs and caps shared by a rack are out of scope.
-- **The driver reacts faster.** Its power limit works inside the GPU, while this controller decides twice a second. Prompt processing causes short peaks that only the driver can catch. Where the cap must never be crossed, set the driver limit as well.
-- **`lookup` needs a calibration** for each GPU, model and mix of request lengths. It refuses to run with one made for another GPU or model, or for lengths more than twice or less than half as long.
-- **`pid` ignores latency.** It uses whatever power the cap allows, so it saves less energy at light load.
-- **Clock locks are cleared.** NVML cannot report a clock lock that was already set, so one made before the run is not put back.
-- **The workload is generated.** Arrivals are Poisson and prompts are random tokens, so prefix caching gives no benefit.
+The full account, with the choices that were rejected and the trade-offs, is in [docs/writeup.md](docs/writeup.md).
 
 ## Development
 
